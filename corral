@@ -89,19 +89,11 @@ RUNTIME_DIR = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()
 # The tmpfs mounts that everything expects to write into.
 SCRATCH = (Path("/tmp"), Path("/var/tmp"), RUNTIME_DIR)
 
-# The first four name sockets that are deliberately out of reach; -w gives the
-# Wayland one back. The rest would send agent config and state back to the
-# caller's own home, which is the exact split the sandbox users exist to keep.
-DROPPED_ENV = (
-    "SSH_AUTH_SOCK",
-    "DBUS_SESSION_BUS_ADDRESS",
-    "WAYLAND_DISPLAY",
-    "DISPLAY",
-    "XDG_CONFIG_HOME",
-    "XDG_DATA_HOME",
-    "XDG_CACHE_HOME",
-    "XDG_STATE_HOME",
-)
+# The only host variables that the sandbox gets, with the LC_* ones. Any other
+# value can name a file, a socket or a session that the sandbox does not have,
+# such as the ssh agent or an editor under the real home, or hold a token.
+# The runtime directory is scratch inside, at the same path.
+HOST_ENV = ("TERM", "COLORTERM", "LANG", "LANGUAGE", "TZ", "XDG_RUNTIME_DIR")
 
 # Daemons that act as root for anyone who can connect. The user namespace
 # keeps the groups of the caller, so a member of 'docker' would get root on the
@@ -865,6 +857,10 @@ def build_command(sources, project, args, username):
                  if entry and not entry.startswith(real_home + "/")]
     path = ":".join([f"{guest_home}/.local/bin", f"{guest_home}/.cargo/bin"] + inherited)
 
+    command += ["--clearenv"]
+    for name, value in os.environ.items():
+        if name in HOST_ENV or name.startswith("LC_"):
+            command += ["--setenv", name, value]
     command += [
         "--setenv", "HOME", str(guest_home),
         "--setenv", "USER", username,
@@ -883,8 +879,6 @@ def build_command(sources, project, args, username):
     ]
     if project_dir:
         command += ["--setenv", "CORRAL_PROJECT", str(project_dir)]
-    for name in DROPPED_ENV:
-        command += ["--unsetenv", name]
     for name, value in variables:
         command += ["--setenv", name, value]
 

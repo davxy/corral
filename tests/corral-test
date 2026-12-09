@@ -157,6 +157,17 @@ is 'DBUS_SESSION_BUS_ADDRESS is dropped' 'unset' \
       probe "$PROJECT" 'echo "${DBUS_SESSION_BUS_ADDRESS:-unset}"')"
 is 'XDG_CONFIG_HOME is dropped' 'unset' \
    "$(probe "$PROJECT" 'echo "${XDG_CONFIG_HOME:-unset}"')"
+# A host value can name a file, a socket or a session that the sandbox does not
+# have, as an EDITOR under the real home, or it can hold a token.
+is 'any other host variable stays on the host' 'unset' \
+   "$(CORRAL_TEST_HOST_ONLY=/host/bin/editor \
+      probe "$PROJECT" 'echo "${CORRAL_TEST_HOST_ONLY:-unset}"')"
+# Without these, programs cannot draw on the terminal, read UTF-8 or show the
+# local time.
+is 'the terminal, locale and runtime variables get in' \
+   "xterm-256color|truecolor|C.UTF-8|en|C.UTF-8|UTC|${XDG_RUNTIME_DIR:-}" \
+   "$(TERM=xterm-256color COLORTERM=truecolor LANG=C.UTF-8 LANGUAGE=en LC_TIME=C.UTF-8 TZ=UTC \
+      probe "$PROJECT" 'echo "$TERM|$COLORTERM|$LANG|$LANGUAGE|$LC_TIME|$TZ|$XDG_RUNTIME_DIR"')"
 path=$(probe "$PROJECT" 'echo "$PATH"' -u other)
 has   'PATH leads with the sandbox home' '/home/other/.local/bin:/home/other/.cargo/bin' "$path"
 hasnt 'PATH keeps nothing under the real home' "$HOST_HOME/" "$path"

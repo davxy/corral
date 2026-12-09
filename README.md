@@ -271,8 +271,9 @@ Hidden:
   session, so logind would power off, reboot or suspend the host for it, and
   UDisks2 would mount a disk. `systemctl`, `timedatectl` and `udisksctl` do
   not work inside.
-- `SSH_AUTH_SOCK`, `DBUS_SESSION_BUS_ADDRESS`, `WAYLAND_DISPLAY`, `DISPLAY`
-  and the `XDG_*_HOME` variables. `PATH` entries under your real home.
+- Your environment variables, except the few that
+  [Environment variables](#environment-variables) lists. `PATH` entries under
+  your real home.
 
 To give the host ssh agent to the sandbox:
 
@@ -371,6 +372,14 @@ corral drops `DISPLAY` and does not bind the X11 socket.
 corral -e RUST_LOG=debug    # explicit value
 corral -e GITHUB_TOKEN      # forward the host's value, an error if unset
 ```
+
+The sandbox does not get the environment of the host. A host value can name a
+file, a socket or a session that the sandbox does not have, such as an
+`EDITOR` under your real home, or it can hold a token. From the host, corral
+passes on only `TERM`, `COLORTERM`, `LANG`, `LANGUAGE`, `LC_*`, `TZ`,
+`XDG_RUNTIME_DIR`, and `PATH` without the entries under your real home. Give
+more with `-e`, with the `env` key, or in the login profile of the sandbox
+home.
 
 corral sets:
 
