@@ -59,10 +59,13 @@ wayland = false
 
 # Settings of one sandbox user, after the keys above. The file
 # ~/.config/corral/users/NAME.toml holds the same keys and applies after this
-# section. A user can set network, vpn, shell, mounts, env, hide and wayland.
+# section. A user can set network, vpn, shell, mounts, env, hide, wayland and
+# background.
 [users.torrent]
 network = "private"
 # The wg-quick config of a WireGuard tunnel for all the traffic, the same as
 # --vpn. It needs the "private" network mode.
 vpn = "~/.config/wireguard/torrent.conf"
 mounts = ["~/Downloads/torrent:~/Downloads:rw"]
+# The background of the terminal while the sandbox runs, as "#rrggbb".
+background = "#203020"

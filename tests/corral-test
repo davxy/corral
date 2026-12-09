@@ -529,6 +529,130 @@ is 'riscv64: another request is allowed' 'allowed' "$(verdict 13)"
 is 'a machine without a known TIOCSTI gets no filter' 'None' "$(verdict 14)"
 
 
+section 'the background color'
+
+# A shell in the sandbox and a shell on the host look the same, and a command
+# typed into the wrong one runs with the wrong rights. The 'background' key
+# gives the terminal another color while the sandbox runs, and the terminal
+# must get its own color back at every exit: also after a failed command,
+# Ctrl-C or SIGTERM. Only a terminal gets the escape sequences, because in a
+# pipe or a file they are garbage.
+BCFG="$TMP/background-config"
+BCFG_FILE="$BCFG/corral/config.toml"
+BUSER_FILE="$BCFG/corral/users/other.toml"
+mkdir -p "$BCFG/corral/users" "$TMP/background-project"
+# background_config LINES... - the config: the base keys, then LINES. No user file.
+background_config() {
+    printf 'homes = "%s"\ndefault_user = "corral"\nnetwork = "none"\n' "$TMP/homes" > "$BCFG_FILE"
+    printf '%s\n' "$@" >> "$BCFG_FILE"
+    rm -f "$BUSER_FILE"
+}
+# on_terminal ACTION [corral args...] - run corral -p with this config on a new
+# pseudo-terminal, as the controlling terminal. The command must print 'ready'.
+# ACTION 'wait' lets it end, 'interrupt' types Ctrl-C after 'ready', and
+# 'terminate' sends SIGTERM to corral after 'ready'. Prints the color sequences
+# as '[background COLOR]' and '[reset]', the 'ready' line, and the exit status,
+# or 'hung' when the terminal stays open for 20 seconds.
+on_terminal() {
+    python3 - "$CORRAL_BIN" "$PROJECT" "$BCFG" "$@" <<'EOF'
+import os, pty, re, select, signal, sys, time
+corral, project, config_home, action, *options = sys.argv[1:]
+pid, terminal = pty.fork()
+if pid == 0:
+    os.chdir(project)
+    os.environ["XDG_CONFIG_HOME"] = config_home
+    os.execv(corral, [corral, "-p", *options])
+output = b""
+acted = False
+deadline = time.monotonic() + 20
+while True:
+    if not select.select([terminal], [], [], max(0, deadline - time.monotonic()))[0]:
+        os.kill(pid, signal.SIGKILL)
+        os.waitpid(pid, 0)
+        print("hung")
+        sys.exit()
+    try:
+        chunk = os.read(terminal, 4096)
+    except OSError:
+        break
+    if not chunk:
+        break
+    output += chunk
+    if not acted and b"ready" in output:
+        acted = True
+        if action == "interrupt":
+            os.write(terminal, b"\x03")
+        elif action == "terminate":
+            os.kill(pid, signal.SIGTERM)
+_, status = os.waitpid(pid, 0)
+text = output.decode(errors="replace").replace("\r", "")
+text = re.sub(r"\x1b\]11;([^\x07\x1b]*)(?:\x07|\x1b\\)", r"\n[background \1]\n", text)
+text = re.sub(r"\x1b\]111(?:\x07|\x1b\\)", "\n[reset]\n", text)
+for line in text.split("\n"):
+    if line == "ready" or line.startswith(("[background ", "[reset]")):
+        print(line)
+print(f"status {os.waitstatus_to_exitcode(status)}")
+EOF
+}
+
+background_config 'background = "#302020"'
+is 'the background key colors the terminal while the sandbox runs' \
+   '[background #302020]
+ready
+[reset]
+status 0' "$(on_terminal wait sh -c 'echo ready')"
+is 'a failed command gets the color back, and its status' \
+   '[background #302020]
+ready
+[reset]
+status 3' "$(on_terminal wait sh -c 'echo ready; exit 3')"
+is 'Ctrl-C gets the color back' \
+   '[background #302020]
+ready
+[reset]
+status 130' "$(on_terminal interrupt sh -c 'echo ready; sleep 300')"
+is 'SIGTERM to corral gets the color back, and takes the sandbox down' \
+   '[background #302020]
+ready
+[reset]
+status 143' "$(on_terminal terminate sh -c 'echo ready; sleep 300')"
+out=$(cd "$PROJECT" && XDG_CONFIG_HOME="$BCFG" "$CORRAL_BIN" -p sh -c 'echo ready' 2>&1)
+is 'without a terminal there is no escape sequence' 'ready' "$out"
+
+background_config
+is 'without the key the terminal keeps its color' 'ready
+status 0' "$(on_terminal wait sh -c 'echo ready')"
+
+# Each sandbox user can have its own color, so that two sandboxes differ too.
+background_config 'background = "#302020"' '[users.other]' 'background = "#203020"'
+is 'the key of the section replaces the config' '[background #203020]' \
+   "$(on_terminal wait -u other sh -c 'echo ready' | head -n 1)"
+is 'only for its user' '[background #302020]' \
+   "$(on_terminal wait sh -c 'echo ready' | head -n 1)"
+printf 'background = "#202030"\n' > "$BUSER_FILE"
+is 'the key of the file replaces the section' '[background #202030]' \
+   "$(on_terminal wait -u other sh -c 'echo ready' | head -n 1)"
+
+# The value goes to the terminal as it is, so only a plain color may pass.
+for bad_color in '"red"' '"#30202"' '"#302020\n"' '"#302020\u0007"' '3'; do
+    background_config "background = $bad_color"
+    XDG_CONFIG_HOME="$BCFG" corral_err "$PROJECT" --dry-run
+    isnt "background = $bad_color is refused" '0' "$PSTATUS"
+    has  'the refusal names the key and the config' \
+         "invalid 'background' in '$BCFG_FILE': expected a color as '#rrggbb'" "$ERR_OUT"
+done
+background_config
+printf 'background = "blue"\n' > "$BUSER_FILE"
+XDG_CONFIG_HOME="$BCFG" corral_err "$PROJECT" -u other --dry-run
+has  'and the file of the user' "invalid 'background' in '$BUSER_FILE'" "$ERR_OUT"
+
+# A '.corral.toml' comes with a repository, and its author must not choose how
+# the sandbox looks: a project could take the color of the host.
+printf 'background = "#302020"\n' > "$TMP/background-project/.corral.toml"
+XDG_CONFIG_HOME="$BCFG" corral_err "$TMP/background-project" --dry-run
+isnt 'a project file cannot set the background' '0' "$PSTATUS"
+
+
 section 'a project under /home'
 
 # Run as 'other' throughout, so that the real home and the sandbox home are
@@ -1220,7 +1344,7 @@ keys = set(config).union(*config.get("users", {}).values())
 print(" ".join(sorted(keys)))' "$1" 2>&1
 }
 is 'the example config names every key' \
-   'default_user env hide homes key_command mounts network shell users vpn wayland' \
+   'background default_user env hide homes key_command mounts network shell users vpn wayland' \
    "$(toml_keys "$(dirname "$CORRAL_BIN")/config.example.toml")"
 
 # The script holds the version. setup.py reads it from there with the pattern

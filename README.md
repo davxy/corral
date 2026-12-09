@@ -94,6 +94,7 @@ The config is `~/.config/corral/config.toml`, or the same path under
 | `key_command` | command that prints the passphrase of an encrypted home, see [Encrypted homes](#encrypted-homes) |
 | `vpn` | the same as `--vpn`, see [VPN](#vpn) |
 | `wayland` | `true` does the same as `-w`, see [GUI programs](#gui-programs) |
+| `background` | terminal background while the sandbox runs, as `#rrggbb`, see [Environment variables](#environment-variables) |
 | `users` | settings of one sandbox user, see [Settings per user](#settings-per-user) |
 
 A value can contain `$(command)`, `$NAME` and `${NAME}`, so the file can name
@@ -121,8 +122,8 @@ $ corral
 
 A section `[users.NAME]` of the config, and a file
 `~/.config/corral/users/NAME.toml`, apply only when the sandbox user is NAME.
-They can set `network`, `vpn`, `shell`, `mounts`, `env`, `hide` and
-`wayland`. For example, a user that downloads through a VPN:
+They can set `network`, `vpn`, `shell`, `mounts`, `env`, `hide`, `wayland`
+and `background`. For example, a user that downloads through a VPN:
 
 ```toml
 [users.torrent]
@@ -132,7 +133,7 @@ mounts = ["~/Downloads/torrent:~/Downloads:rw"]
 ```
 
 The order is the config, the section, then the file. `network`, `vpn`,
-`shell` and `wayland` replace the earlier value. `mounts`, `env` and `hide`
+`shell`, `wayland` and `background` replace the earlier value. `mounts`, `env` and `hide`
 add up, and a later entry for the same target or name wins. The values expand as in the
 config, but only the values of the user that starts. `list`, `remove`,
 `encrypt` and `check` do not read them. Each source prints its own line:
@@ -397,6 +398,19 @@ Use `CORRAL` to know that you are in a sandbox:
 [ -n "$CORRAL" ] || { echo "refusing to run outside corral" >&2; exit 1; }
 PS1="(${CORRAL_USER}) ${PS1}"   # in the sandbox .bashrc
 ```
+
+To see the sandbox at a glance, give its user a terminal background:
+
+```toml
+[users.corral]
+background = "#302020"
+```
+
+When stderr is a terminal, corral sets this color with the escape sequence
+OSC 11 before the sandbox starts. At the exit, OSC 111 gives back the color of
+the terminal config, not a color that you set at runtime. In zellij, only the
+pane changes. The color is only a hint: a program in the sandbox can change
+it, and it stays after a `kill -9` of corral.
 
 Claude Code hides the prompt. To show the sandbox in its status line, put this
 in `~/.claude/settings.json` of the sandbox home:

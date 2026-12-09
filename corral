@@ -30,7 +30,7 @@ CONFIG_PATH = XDG_CONFIG_HOME / "corral" / "config.toml"
 # the user, and 'list' finds every home with the 'homes' of the config.
 # 'key_command' gets the user as '$1'.
 USERS_DIR = XDG_CONFIG_HOME / "corral" / "users"
-USER_KEYS = ("network", "vpn", "shell", "mounts", "env", "hide", "wayland")
+USER_KEYS = ("network", "vpn", "shell", "mounts", "env", "hide", "wayland", "background")
 
 # The flags a project ships with, read from the project directory only. A file
 # found by walking upward is one the caller may never have read.
@@ -80,6 +80,13 @@ USERNAME_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
 ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 # The same names, found at the start of the text after a '$' in the config.
 VARIABLE_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+# The 'background' color goes to the terminal in an escape sequence, so a
+# value must not be able to end the sequence. OSC 111 gives back the color of
+# the terminal config.
+COLOR_RE = re.compile(r"#[0-9A-Fa-f]{6}")
+SET_BACKGROUND = "\033]11;{}\033\\"
+RESET_BACKGROUND = "\033]111\033\\"
 
 # Session sockets live here. A read-only bind does not stop connect(), so
 # leaving the host's runtime directory in place would hand the sandbox the
@@ -701,6 +708,14 @@ def chosen_wayland(sources, args):
     return wayland, origin
 
 
+def chosen_background(sources):
+    """The color of the 'background' key, or None."""
+    label, color = setting(sources, "background")
+    if label and not (isinstance(color, str) and COLOR_RE.fullmatch(color)):
+        raise SystemExit(f"invalid 'background' in '{label}': expected a color as '#rrggbb'")
+    return color
+
+
 def build_command(sources, project, args, username):
     network = (args.net or project.get("network") or setting(sources, "network")[1]
                or DEFAULT_NETWORK)
@@ -981,10 +996,12 @@ def run_sandbox(command):
     handles it; corral only waits. A Python handler rather than SIG_IGN,
     because an ignored signal survives exec and the command would start deaf
     to Ctrl-C. The child takes SIGKILL when corral dies: bwrap does that for
-    its own child, pasta does not.
+    its own child, pasta does not. SIGTERM raises SystemExit, so that the work
+    after the exit still runs. subprocess.run kills the child first.
     """
     for signum in (signal.SIGINT, signal.SIGQUIT):
         signal.signal(signum, lambda *_: None)
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(128 + signal.SIGTERM))
     status = subprocess.run(command, preexec_fn=die_with_parent).returncode
     return 128 - status if status < 0 else status
 
@@ -1603,6 +1620,7 @@ def main():
     sources = [(CONFIG_PATH, settings)] + [(label, expand_table(table, label))
                                            for label, table in users]
     command = build_command(sources, project, args, username)
+    background = chosen_background(sources)
     homes = Path(settings["homes"]).expanduser()
     home = prepare_home(homes, username, settings, args.dry_run)
     for label, flags in config_flags([(CONFIG_PATH, config)] + users, project, args):
@@ -1613,9 +1631,16 @@ def main():
     if args.dry_run:
         print(shlex.join(command))
         return
-    if cipher_dir(homes, username).is_dir():
-        raise SystemExit(run_and_lock(command, home))
-    raise SystemExit(run_sandbox(command))
+    tinted = background is not None and sys.stderr.isatty()
+    if tinted:
+        print(SET_BACKGROUND.format(background), end="", file=sys.stderr, flush=True)
+    try:
+        if cipher_dir(homes, username).is_dir():
+            raise SystemExit(run_and_lock(command, home))
+        raise SystemExit(run_sandbox(command))
+    finally:
+        if tinted:
+            print(RESET_BACKGROUND, end="", file=sys.stderr, flush=True)
 
 
 if __name__ == "__main__":
