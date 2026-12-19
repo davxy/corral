@@ -276,10 +276,13 @@ def guard_project_mount(source, hidden_files, hidden_directories, project_dir):
     project file comes with a repository that the caller may never have read.
     The project itself is shown anyway, but not a hidden file in it: a symbolic
     link in a target keeps the file from its /dev/null; see hide_targets.
+    SCRATCH is emptied for the agent and bus sockets in it, so a parent of it,
+    such as /run, counts as well.
     """
-    exposed = [path for path in hidden_files if path == source or source in path.parents]
+    scratch = [directory.resolve() for directory in SCRATCH]
+    exposed = [path for path in hidden_files + scratch if path == source or source in path.parents]
     if not inside_project(source, project_dir):
-        exposed += [directory for directory in hidden_directories + [Path.home().resolve()]
+        exposed += [directory for directory in hidden_directories + scratch + [Path.home().resolve()]
                     if directory == source or directory in source.parents]
     if exposed:
         raise SystemExit(f"refusing to mount '{source}': corral hides '{exposed[0]}'.\n"

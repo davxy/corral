@@ -1224,13 +1224,16 @@ section 'the project file'
 # only, a flag beats it, and it cannot lift the guard on $HOME and '/'. The one
 # line it prints is what makes a mount from a file nobody read visible.
 FPROJECT="$TMP/filed"
-mkdir -p "$FPROJECT/sub" "$TMP/fixtures"
+mkdir -p "$FPROJECT/sub" "$FPROJECT/shared" "$TMP/fixtures"
 echo fixture > "$TMP/fixtures/file"
+echo shared > "$FPROJECT/shared/file"
+# A path of the project, because the file cannot mount one next to it in /tmp.
+FSPEC="shared:$TMP/sibling"
 # One key per argument, because a TOML table needs a line for each. With no
 # argument the file holds an empty table.
 project_file() { printf '%s\n' "$@" > "$FPROJECT/.corral.toml"; }
 
-project_file 'network = "host"' 'user = "other"' 'mounts = ["../sibling"]' 'env = ["RUST_LOG=debug"]'
+project_file 'network = "host"' 'user = "other"' "mounts = [\"$FSPEC\"]" 'env = ["RUST_LOG=debug"]'
 is   'a mount from the file applies, relative to the project' 'shared' \
      "$(probe "$FPROJECT" 'cat '"$TMP"'/sibling/file')"
 is   'a variable from the file applies' 'debug' "$(probe "$FPROJECT" 'echo "${RUST_LOG:-unset}"')"
@@ -1238,7 +1241,7 @@ isnt 'the network mode from the file applies' 'lo' "$(probe "$FPROJECT" "python3
 is   'the user from the file applies' 'other' "$(probe "$FPROJECT" 'echo "$CORRAL_USER"')"
 corral_err "$FPROJECT" --dry-run
 has   'one line names the file and what it added' \
-      '.corral.toml: -n host -u other -m ../sibling -e RUST_LOG=debug' "$ERR_OUT"
+      ".corral.toml: -n host -u other -m $FSPEC -e RUST_LOG=debug" "$ERR_OUT"
 hasnt 'that line is not on stdout' '.corral.toml' \
       "$(cd "$FPROJECT" && "$CORRAL_BIN" -p --dry-run 2>/dev/null)"
 
@@ -1252,7 +1255,7 @@ is   'a mount flag adds to the file' 'shared fixture' \
 is   'a mount flag on the same target beats the file' 'wrote' \
      "$(probe "$FPROJECT" 'touch '"$TMP"'/sibling/from-flag && echo wrote' -m "$TMP/sibling::rw")"
 corral_err "$FPROJECT" -n none -u corral -e RUST_LOG=trace --dry-run
-has   'the line omits what a flag replaced' '.corral.toml: -m ../sibling' "$ERR_OUT"
+has   'the line omits what a flag replaced' ".corral.toml: -m $FSPEC" "$ERR_OUT"
 hasnt 'including the variable' 'RUST_LOG=debug' "$ERR_OUT"
 
 is 'a file in a parent directory is not read' 'unset' \
@@ -1294,6 +1297,37 @@ project_file 'mounts = ["/home:/tmp/h:rw"]'
 corral_err "$FPROJECT" --dry-run
 isnt '/home itself is refused from the file' '0' "$PSTATUS"
 has  'that refusal names what corral hides' 'corral hides' "$ERR_OUT"
+
+# corral empties /tmp, /var/tmp and the runtime directory. They hold the
+# sockets of the ssh and gpg agents, the display, the session bus and tmux,
+# and the last two run a command on the host for anyone who connects. A
+# project in /tmp still mounts its own paths, as the tests above do.
+case "$TMP" in
+/tmp/*)
+    project_file 'mounts = ["../fixtures"]'
+    corral_err "$FPROJECT" --dry-run
+    isnt 'a project in /tmp cannot mount the folder next to it' '0' "$PSTATUS"
+    has  'the refusal names /tmp' "corral hides '/tmp'" "$ERR_OUT"
+    ;;
+*)
+    skip 'a project in /tmp cannot mount the folder next to it' "\$TMP is $TMP"
+    skip 'the refusal names /tmp' "\$TMP is $TMP"
+    ;;
+esac
+if [ -n "${XDG_RUNTIME_DIR:-}" ] && [ -d "${XDG_RUNTIME_DIR:-}" ]; then
+    runtime=$(cd "$XDG_RUNTIME_DIR" && pwd -P)
+    project_file "mounts = [\"$runtime\"]"
+    corral_err "$FPROJECT" --dry-run
+    isnt 'the runtime directory is refused from the file' '0' "$PSTATUS"
+    project_file "mounts = [\"$(dirname "$runtime"):/tmp/run\"]"
+    corral_err "$FPROJECT" --dry-run
+    isnt 'and so is its parent' '0' "$PSTATUS"
+    has  'that refusal names the runtime directory' "corral hides '$runtime'" "$ERR_OUT"
+else
+    skip 'the runtime directory is refused from the file' 'XDG_RUNTIME_DIR is not set'
+    skip 'and so is its parent' 'XDG_RUNTIME_DIR is not set'
+    skip 'that refusal names the runtime directory' 'XDG_RUNTIME_DIR is not set'
+fi
 
 project_file 'force = true'
 corral_err "$FPROJECT" --dry-run
@@ -1412,7 +1446,7 @@ hasnt 'a config with no mounts prints no line' 'config.toml' \
 is 'a mount flag on the same target beats the config' 'wrote' \
    "$(XDG_CONFIG_HOME="$MCFG" probe "$PROJECT" \
       'touch '"$TMP"'/sibling/from-flag && echo wrote' -m "$TMP/sibling::rw")"
-project_file 'mounts = ["../sibling::rw"]'
+project_file "mounts = [\"$FSPEC:rw\"]"
 is 'a project file mount on the same target beats the config' 'wrote' \
    "$(XDG_CONFIG_HOME="$MCFG" probe "$FPROJECT" 'touch '"$TMP"'/sibling/from-file && echo wrote')"
 project_file

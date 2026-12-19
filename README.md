@@ -170,10 +170,10 @@ $ corral -p
 ```
 
 Read this line for a repository that you did not write. A project file cannot
-mount `/`, a [hidden](#filesystem) directory, a path in one or a parent of one,
-except the project and the paths in it. It cannot mount a hidden file or a
-directory that holds one, also in the project. Your home is hidden, so for a
-project in your home, `../core` needs `-m ../core`.
+mount `/`, a [hidden](#filesystem) directory, `/tmp`, `/var/tmp`, a path in one
+of them or a parent of one, except the project and the paths in it. It cannot
+mount a hidden file or a directory that holds one, also in the project. So for
+a project in your home or in `/tmp`, `../core` needs `-m ../core`.
 
 ## Sandbox users
 
