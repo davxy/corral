@@ -171,8 +171,9 @@ $ corral -p
 
 Read this line for a repository that you did not write. A project file cannot
 mount `/`, a [hidden](#filesystem) directory, a path in one or a parent of one,
-except the project and the paths in it. Your home is hidden, so for a project
-in your home, `../core` needs `-m ../core`.
+except the project and the paths in it. It cannot mount a hidden file or a
+directory that holds one, also in the project. Your home is hidden, so for a
+project in your home, `../core` needs `-m ../core`.
 
 ## Sandbox users
 
@@ -298,7 +299,7 @@ corral -p -m ./vendor::ro          # one directory of the project read only
 
 The syntax is `HOST[:GUEST[:MODE]]`, and `-m` is repeatable. GUEST is the host
 path when not given. MODE is `ro` (default), `rw` or `tmp`. In HOST, `~` is
-your home. In GUEST, `~` is the sandbox home.
+your home. In GUEST, `~` is the sandbox home, and `..` is not allowed.
 
 A missing mount point is created. In the project and the sandbox home, it stays
 on the host after exit. Elsewhere, its parent must exist on the host.

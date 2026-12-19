@@ -1781,10 +1781,27 @@ if [ -S "$DSOCK" ]; then
           -m "$DAEMON:~/daemon")"
     is 'and in the project' 'refused' \
        "$(XDG_CONFIG_HOME="$MCFG" connects "$DAEMON" "$DSOCK")"
+    # corral finds the paths to cover from the mount targets, as text. The
+    # kernel follows a '..' or a symbolic link in a target, so a second mount
+    # on the text parent leaves the socket bare at the real path. A '..' is
+    # refused. A project file can ship a link, and the sandbox can write one in
+    # the project, so a project file cannot mount the socket at all.
+    XDG_CONFIG_HOME="$MCFG" corral_err "$PROJECT" -m "$DAEMON:$TMP/x/../y" \
+        -m "$TMP/sibling:$TMP/x" --dry-run
+    isnt 'a mount target with .. is refused' '0' "$PSTATUS"
+    has  'the refusal names the ..' "'..'" "$ERR_OUT"
     project_file "mounts = [\"$DAEMON\"]"
-    is 'and when a project file asks for the mount' 'refused' \
-       "$(XDG_CONFIG_HOME="$MCFG" connects "$FPROJECT" "$DSOCK")"
+    XDG_CONFIG_HOME="$MCFG" corral_err "$FPROJECT" --dry-run
+    isnt 'a project file cannot mount a directory that holds the socket' '0' "$PSTATUS"
+    has  'the refusal names the socket' "corral hides '$DSOCK'" "$ERR_OUT"
+    project_file "mounts = [\"$DSOCK:/tmp/sock\"]"
+    XDG_CONFIG_HOME="$MCFG" corral_err "$FPROJECT" --dry-run
+    isnt 'nor the socket itself' '0' "$PSTATUS"
     project_file
+    printf 'mounts = [".:/tmp/copy"]\n' > "$DAEMON/.corral.toml"
+    XDG_CONFIG_HOME="$MCFG" corral_err "$DAEMON" --dry-run
+    isnt 'nor the project when the socket is in it' '0' "$PSTATUS"
+    rm "$DAEMON/.corral.toml"
     is 'a mount on top of the directory leaves nothing to hide' 'ran' \
        "$(XDG_CONFIG_HOME="$MCFG" probe "$PROJECT" 'echo ran' \
           -m "$DAEMON" -m "$TMP/sibling:$DAEMON")"
