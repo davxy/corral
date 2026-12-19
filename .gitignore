@@ -6,3 +6,4 @@ pkg/
 src/
 *.pkg.tar.zst
 .SRCINFO
+drill/
