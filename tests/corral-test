@@ -1271,6 +1271,30 @@ corral_err "$FPROJECT" --force --dry-run
 isnt '--force does not lift that refusal' '0' "$PSTATUS"
 has  'and the refusal names the file' '.corral.toml' "$ERR_OUT"
 
+# The real home holds the ssh keys, and a writable ~/.config lets the sandbox
+# put a command in the corral config, which the next start runs on the host.
+# So the file must not reach a path that corral hides. A flag can, because the
+# caller wrote it. The project is shown anyway, so its own paths stay allowed.
+HPROJECT="$HOMETMP/filed"
+mkdir -p "$HPROJECT/vendor" "$HOMETMP/core"
+echo core > "$HOMETMP/core/file"
+printf 'mounts = ["../core"]\n' > "$HPROJECT/.corral.toml"
+corral_err "$HPROJECT" --dry-run
+isnt 'a directory in the real home is refused from the file' '0' "$PSTATUS"
+has  'the refusal names what corral hides' 'corral hides' "$ERR_OUT"
+has  'and names the file' "A '.corral.toml' cannot ask for it" "$ERR_OUT"
+corral_err "$HPROJECT" --force --dry-run
+isnt '--force does not lift it either' '0' "$PSTATUS"
+is   'a flag can mount it' 'core' \
+     "$(probe "$PROJECT" 'cat '"$HOMETMP"'/core/file' -m "$HOMETMP/core")"
+printf 'mounts = ["./vendor::ro"]\n' > "$HPROJECT/.corral.toml"
+corral_err "$HPROJECT" --dry-run
+is   'a directory of a project in the real home is not refused' '0' "$PSTATUS"
+project_file 'mounts = ["/home:/tmp/h:rw"]'
+corral_err "$FPROJECT" --dry-run
+isnt '/home itself is refused from the file' '0' "$PSTATUS"
+has  'that refusal names what corral hides' 'corral hides' "$ERR_OUT"
+
 project_file 'force = true'
 corral_err "$FPROJECT" --dry-run
 isnt 'a force key is refused' '0' "$PSTATUS"
@@ -1857,6 +1881,10 @@ else
         "$(XDG_CONFIG_HOME="$MCFG" probe "$ZONE/proj" "touch '$ZONE/x'")"
     is 'a mount in it is bound back' 'secret' \
        "$(XDG_CONFIG_HOME="$MCFG" reads "$ZONE/other/secret" -m "$ZONE/other")"
+    project_file "mounts = [\"$ZONE/other\"]"
+    XDG_CONFIG_HOME="$MCFG" corral_err "$FPROJECT" --dry-run
+    isnt 'but not from a project file' '0' "$PSTATUS"
+    project_file
 
     mount_config "hide = [\"$VISIBLE/zone-link\"]"
     is 'a hidden directory named through a link is hidden' 'gone' \

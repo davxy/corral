@@ -169,8 +169,10 @@ $ corral -p
 .corral.toml: -n host -u myproject -m ../core -m /data/fixtures:/data:ro -e RUST_LOG=debug
 ```
 
-Read this line for a repository that you did not write. A project file can
-mount any path except `$HOME`, `/` and the parents of hidden directories.
+Read this line for a repository that you did not write. A project file cannot
+mount `/`, a [hidden](#filesystem) directory, a path in one or a parent of one,
+except the project and the paths in it. Your home is hidden, so for a project
+in your home, `../core` needs `-m ../core`.
 
 ## Sandbox users
 

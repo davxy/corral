@@ -266,6 +266,21 @@ def guard_path(path, hidden, force, message, remedy=FORCE_REMEDY):
                              f"{remedy}")
 
 
+def guard_project_mount(source, hidden, project_dir):
+    """Refuse a mount of the project file that shows what corral hides.
+
+    A flag or the config can mount '~/notes', because the caller wrote it. The
+    project file comes with a repository that the caller may never have read.
+    The project itself is shown anyway.
+    """
+    if inside_project(source, project_dir):
+        return
+    for directory in hidden + [Path.home().resolve()]:
+        if source == directory or directory in source.parents:
+            raise SystemExit(f"refusing to mount '{source}': corral hides '{directory}'.\n"
+                             f"A '{PROJECT_FILE}' cannot ask for it. Pass the mount as a flag.")
+
+
 def guard_overlays(mounts):
     """Refuse the overlay sources that overlayfs cannot take.
 
@@ -744,10 +759,13 @@ def build_command(sources, project, args, username):
     if project_dir:
         guard_path(project_dir, hidden_directories, args.force,
                    f"refusing '{project_dir}' as the project")
+    project_mounts = [parse_mount(spec, guest_home, hidden_directories, False, PROJECT_REMEDY)
+                      for spec in project.get("mounts", [])]
+    for source, _, _ in project_mounts:
+        guard_project_mount(source, hidden_directories, project_dir)
     mounts = ([parse_mount(spec, guest_home, hidden_directories, False, CONFIG_REMEDY.format(label))
                for label, spec in config_mounts(sources)]
-              + [parse_mount(spec, guest_home, hidden_directories, False, PROJECT_REMEDY)
-                 for spec in project.get("mounts", [])]
+              + project_mounts
               + [parse_mount(spec, guest_home, hidden_directories, args.force)
                  for spec in args.mount])
     guard_overlays(mounts)
