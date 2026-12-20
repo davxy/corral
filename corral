@@ -9,6 +9,7 @@ import ipaddress
 import os
 import platform
 import re
+import select
 import shlex
 import shutil
 import signal
@@ -1020,15 +1021,38 @@ def die_with_parent():
     ctypes.CDLL(None, use_errno=True).prctl(PR_SET_PDEATHSIG, signal.SIGKILL)
 
 
+def kill_with_corral(child):
+    """Fork a process that kills CHILD if corral ends first, and return its pid.
+
+    Where AppArmor confines pasta, as on Ubuntu, the kernel clears the signal of
+    die_with_parent at the exec into the profile. bwrap sets it again on itself,
+    pasta does not.
+    """
+    corral = os.pidfd_open(os.getpid())
+    sandbox = os.pidfd_open(child)
+    reaper = os.fork()
+    if reaper == 0:
+        try:
+            ready, _, _ = select.select([corral, sandbox], [], [])
+            if sandbox not in ready:
+                signal.pidfd_send_signal(sandbox, signal.SIGKILL)
+        finally:
+            os._exit(0)
+    os.close(corral)
+    os.close(sandbox)
+    return reaper
+
+
 def run_sandbox(command):
     """Run the sandbox and wait for it, so that work after the exit has a process.
 
     Ctrl-C reaches the whole foreground group, corral included. The command
     handles it; corral only waits. A Python handler rather than SIG_IGN,
     because an ignored signal survives exec and the command would start deaf
-    to Ctrl-C. The child takes SIGKILL when corral dies: bwrap does that for
-    its own child, pasta does not. SIGTERM raises SystemExit, so that the work
-    after the exit still runs. subprocess.run kills the child first.
+    to Ctrl-C. The child takes SIGKILL when corral dies. SIGTERM raises
+    SystemExit, so that the work after the exit still runs, and the child is
+    killed first. corral waits for the process of kill_with_corral too: it holds
+    the descriptors of corral, and one of them keeps an encrypted home busy.
     """
     for signum in (signal.SIGINT, signal.SIGQUIT):
         signal.signal(signum, lambda *_: None)
@@ -1036,7 +1060,16 @@ def run_sandbox(command):
     # bwrap is pid 1 of the sandbox, and /proc/1/environ shows what it got from
     # execve, whatever --clearenv does after. PATH lets each step find the next.
     launch = {**host_env(), "PATH": os.environ.get("PATH", os.defpath)}
-    status = subprocess.run(command, env=launch, preexec_fn=die_with_parent).returncode
+    with subprocess.Popen(command, env=launch, preexec_fn=die_with_parent) as child:
+        reaper = kill_with_corral(child.pid) if command[0] == "pasta" else None
+        try:
+            status = child.wait()
+        except BaseException:
+            child.kill()
+            raise
+        finally:
+            if reaper:
+                os.waitpid(reaper, 0)
     return 128 - status if status < 0 else status
 
 

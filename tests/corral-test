@@ -989,6 +989,33 @@ for mode in $modes; do
     fi
 done
 
+# Ubuntu confines pasta with AppArmor, and the kernel clears the parent-death
+# signal at the exec into the profile. This pasta clears it in the same way,
+# so that a host without AppArmor checks it too.
+if [[ " $modes " == *" private "* ]]; then
+    mkdir -p "$TMP/confined"
+    cat > "$TMP/confined/pasta" <<EOF
+#!/usr/bin/env python3
+import ctypes, os, sys
+PR_SET_PDEATHSIG = 1
+ctypes.CDLL(None).prctl(PR_SET_PDEATHSIG, 0)
+os.execv("$(command -v pasta)", ["pasta"] + sys.argv[1:])
+EOF
+    chmod +x "$TMP/confined/pasta"
+    (cd "$PROJECT" && PATH="$TMP/confined:$PATH" exec "$CORRAL_BIN" -p -n private sleep 31700) \
+        >/dev/null 2>&1 &
+    BGPID=$!
+    if await_sleep 31700; then
+        kill -KILL "$BGPID"
+        wait "$BGPID" 2>/dev/null
+        await_gone 31700
+        is 'private: also where pasta loses the parent-death signal' 'gone' \
+           "$(sleeping 31700 && echo still there || echo gone)"
+    else
+        bad 'private: also where pasta loses the parent-death signal' 'the sandbox never started'
+    fi
+fi
+
 # The command is a positional, so corral stops at the first word that is not an
 # option. Everything after that word has to reach the command untouched, even a
 # flag corral owns itself, and a typo in a corral option has to fail rather than
