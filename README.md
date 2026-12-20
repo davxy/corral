@@ -397,6 +397,10 @@ passes on only `TERM`, `COLORTERM`, `LANG`, `LANGUAGE`, `LC_*`, `TZ`,
 more with `-e`, with the `env` key, or in the login profile of the sandbox
 home.
 
+Every user of the host can read the command line of a process in `/proc`, so
+corral gives the variables to `bwrap` through a file descriptor. `-e NAME=VALUE`
+is on the command line of corral itself, so give a token as `-e NAME`.
+
 corral sets:
 
 | variable | value |

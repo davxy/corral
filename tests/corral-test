@@ -1053,6 +1053,29 @@ EOF
     fi
 fi
 
+# procfs shows the command line of a process to every uid, and its environment
+# only to the same uid. A token in the command line of bwrap, or of pasta and
+# the steps that start bwrap, is readable by every user of the host while the
+# sandbox runs. corral gets the name only, as the user typed it.
+secret="corral-test-secret-$$"
+cmdlines() { for file in /proc/[0-9]*/cmdline; do tr '\0' ' ' < "$file"; echo; done 2>/dev/null; }
+for mode in $modes; do
+    (cd "$PROJECT" && CORRAL_TEST_SECRET=$secret exec "$CORRAL_BIN" -p -n "$mode" \
+        -e CORRAL_TEST_SECRET sleep 31703) >/dev/null 2>&1 &
+    BGPID=$!
+    if await_sleep 31703; then
+        seen=$(cmdlines)
+        has "$mode: the scan sees the command line of the sandbox" 'sleep 31703' "$seen"
+        is  "$mode: no command line holds a value of the sandbox" '' \
+            "$(printf '%s\n' "$seen" | grep -F -- "$secret" | cut -d' ' -f1)"
+    else
+        bad "$mode: no command line holds a value of the sandbox" 'the sandbox never started'
+    fi
+    kill "$BGPID"
+    wait "$BGPID" 2>/dev/null
+    await_gone 31703
+done
+
 # The command is a positional, so corral stops at the first word that is not an
 # option. Everything after that word has to reach the command untouched, even a
 # flag corral owns itself, and a typo in a corral option has to fail rather than
@@ -1390,6 +1413,37 @@ CORRAL_TEST_TOKEN=from-host corral_err "$FPROJECT" --dry-run
 isnt  'a bare name in the file is refused' '0' "$PSTATUS"
 has   'the refusal says why' 'cannot forward a host variable' "$ERR_OUT"
 hasnt 'and the host value goes nowhere' 'from-host' "$ERR_OUT"
+
+# A file can give the sandbox LD_PRELOAD, because a library there runs in the
+# sandbox only. But the launch runs on the host until bwrap has made the
+# sandbox: pasta, the shims and bwrap, which is not setuid. If one of them got
+# the variable, a library of the repository would run on the host. $TMP is
+# hidden in the sandbox, so only a process on the host writes the record.
+if command -v cc >/dev/null; then
+    cat > "$TMP/preload.c" <<EOF
+#include <stdio.h>
+#include <unistd.h>
+__attribute__((constructor)) static void record(void) {
+    char exe[4096] = "";
+    readlink("/proc/self/exe", exe, sizeof exe - 1);
+    FILE *log = fopen("$TMP/preloaded", "a");
+    if (log) { fprintf(log, "%s\n", exe); fclose(log); }
+}
+EOF
+    cc -shared -fPIC -o "$FPROJECT/preload.so" "$TMP/preload.c"
+    project_file 'env = ["LD_PRELOAD=./preload.so"]'
+    for mode in $modes; do
+        rm -f "$TMP/preloaded"
+        is "$mode: a library from the file loads in the sandbox" 'loaded' \
+           "$(probe "$FPROJECT" 'grep -q preload.so /proc/self/maps && echo loaded' -n "$mode")"
+        is "$mode: no process on the host loads it" '' \
+           "$(sort -u "$TMP/preloaded" 2>/dev/null)"
+    done
+    rm "$FPROJECT/preload.so"
+    project_file
+else
+    skip 'a library from the file stays out of the host' 'no cc'
+fi
 
 project_file 'mounts = ["~"]'
 corral_err "$FPROJECT" --dry-run

@@ -69,6 +69,10 @@ WG_QUICK_KEYS = ("address", "dns", "mtu", "table", "preup", "postup", "predown",
 
 # The first argument with which corral runs itself inside pasta; see vpn_helper.
 VPN_HELPER = "--vpn-helper"
+# The first argument with which corral runs itself to start bwrap, and the
+# prefix of the variables that it gives to bwrap; see env_helper.
+ENV_HELPER = "--env-helper"
+SANDBOX_ENV_PREFIX = "CORRAL_SANDBOX_"
 
 # cryfs takes the passphrase on stdin and asks nothing else, and it does not
 # call home to look for a newer version.
@@ -964,29 +968,26 @@ def build_command(sources, project, args, username):
                  if entry and not entry.startswith(real_home + "/")]
     path = ":".join([f"{guest_home}/.local/bin", f"{guest_home}/.cargo/bin"] + inherited)
 
-    command += ["--clearenv"]
-    for name, value in host_env().items():
-        command += ["--setenv", name, value]
-    command += [
-        "--setenv", "HOME", str(guest_home),
-        "--setenv", "USER", username,
-        "--setenv", "LOGNAME", username,
-        "--setenv", "SHELL", shell,
-        "--setenv", "PATH", path,
+    environment = {
+        **host_env(),
+        "HOME": str(guest_home),
+        "USER": username,
+        "LOGNAME": username,
+        "SHELL": shell,
+        "PATH": path,
         # The only reliable way to tell from inside that this is a sandbox.
         # USER and the hostname can both be anything, so a shell prompt, a
         # .bashrc or a script that must not run on the host needs its own name
         # to test. It doubles as the guard against nesting; see main().
-        "--setenv", "CORRAL", "1",
-        "--setenv", "CORRAL_USER", username,
+        "CORRAL": "1",
+        "CORRAL_USER": username,
         # claude renders in the alternate screen otherwise, which terminals
         # keep no scrollback for.
-        "--setenv", "CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN", "1",
-    ]
+        "CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN": "1",
+    }
     if project_dir:
-        command += ["--setenv", "CORRAL_PROJECT", str(project_dir)]
-    for name, value in variables:
-        command += ["--setenv", name, value]
+        environment["CORRAL_PROJECT"] = str(project_dir)
+    environment.update(variables)
 
     command += [
         # The caller's ids in every network mode. Under pasta, bwrap starts
@@ -1013,6 +1014,8 @@ def build_command(sources, project, args, username):
     # for a POSIX shell, and fish reads a backslash in quotes in another way.
     command += (["--", "bash", "-lc", shlex.join(args.command)] if args.command
                 else ["--", shell, "-l"])
+
+    command = [sys.executable, str(Path(__file__).resolve()), ENV_HELPER] + command
 
     if seccomp:
         # pasta closes every inherited file descriptor, so the filter is opened
@@ -1041,7 +1044,7 @@ def build_command(sources, project, args, username):
                    "--tcp-ns", "none", "--udp-ns", "none",
                    "--no-map-gw", "--dns", "none", "--"] + command
 
-    return command
+    return command, {SANDBOX_ENV_PREFIX + name: value for name, value in environment.items()}
 
 
 def host_destinations():
@@ -1111,6 +1114,28 @@ def vpn_helper(path, command):
     os.execvp(command[0], command)
 
 
+def env_helper(command):
+    """Exec COMMAND, which is bwrap, with the variables of the sandbox in a memfd.
+
+    procfs shows the argv of a process to every uid, and its environment only
+    to the same uid. So the variables of the sandbox come in the environment,
+    with SANDBOX_ENV_PREFIX, because pasta and the steps before this one run on
+    the host, and a project file can set LD_PRELOAD. bwrap runs on the host
+    too, so it reads them as arguments from the memfd, and sets them inside.
+    """
+    prefix = SANDBOX_ENV_PREFIX.encode()
+    arguments, launch = [b"--clearenv"], {}
+    for name, value in os.environb.items():
+        if name.startswith(prefix):
+            arguments += [b"--setenv", name.removeprefix(prefix), value]
+        else:
+            launch[name] = value
+    memfd = os.memfd_create("bwrap-arguments", 0)
+    os.write(memfd, b"".join(argument + b"\0" for argument in arguments))
+    os.lseek(memfd, 0, os.SEEK_SET)
+    os.execvpe(command[0], [command[0], "--args", str(memfd), *command[1:]], launch)
+
+
 def die_with_parent():
     PR_SET_PDEATHSIG = 1
     ctypes.CDLL(None, use_errno=True).prctl(PR_SET_PDEATHSIG, signal.SIGKILL)
@@ -1142,7 +1167,7 @@ def kill_with_corral(child):
     return reaper
 
 
-def run_sandbox(command):
+def run_sandbox(command, carried):
     """Run the sandbox and wait for it, so that work after the exit has a process.
 
     Ctrl-C reaches the whole foreground group, corral included. The command
@@ -1158,7 +1183,7 @@ def run_sandbox(command):
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(128 + signal.SIGTERM))
     # bwrap is pid 1 of the sandbox, and /proc/1/environ shows what it got from
     # execve, whatever --clearenv does after. PATH lets each step find the next.
-    launch = {**host_env(), "PATH": os.environ.get("PATH", os.defpath)}
+    launch = {**host_env(), "PATH": os.environ.get("PATH", os.defpath), **carried}
     with subprocess.Popen(command, env=launch, preexec_fn=die_with_parent) as child:
         reaper = kill_with_corral(child.pid) if command[0] == "pasta" else None
         try:
@@ -1172,7 +1197,7 @@ def run_sandbox(command):
     return 128 - status if status < 0 else status
 
 
-def run_and_lock(command, home):
+def run_and_lock(command, carried, home):
     """Run the sandbox, then lock the home unless another sandbox of the user
     still uses it.
 
@@ -1183,7 +1208,7 @@ def run_and_lock(command, home):
     """
     held = os.open(home, os.O_RDONLY | os.O_DIRECTORY)
     try:
-        return run_sandbox(command)
+        return run_sandbox(command, carried)
     finally:
         os.close(held)
         subprocess.run(["fusermount", "-u", str(home)], capture_output=True)
@@ -1720,6 +1745,8 @@ def load_settings(*keys):
 def main():
     if sys.argv[1:2] == [VPN_HELPER]:
         vpn_helper(Path(sys.argv[2]), sys.argv[3:])
+    if sys.argv[1:2] == [ENV_HELPER]:
+        env_helper(sys.argv[2:])
 
     parser = argparse.ArgumentParser(
         prog="corral",
@@ -1796,7 +1823,7 @@ def main():
     users = user_sources(config, username)
     sources = [(CONFIG_PATH, settings)] + [(label, expand_table(table, label))
                                            for label, table in users]
-    command = build_command(sources, project, args, username)
+    command, carried = build_command(sources, project, args, username)
     background = chosen_background(sources)
     homes = Path(settings["homes"]).expanduser()
     home = prepare_home(homes, username, settings, args.dry_run)
@@ -1806,15 +1833,16 @@ def main():
     if flags:
         print(f"{PROJECT_FILE}: {shlex.join(flags)}", file=sys.stderr)
     if args.dry_run:
-        print(shlex.join(command))
+        print(shlex.join(["env", *(f"{name}={value}" for name, value in carried.items()),
+                          *command]))
         return
     tinted = background is not None and sys.stderr.isatty()
     if tinted:
         print(SET_BACKGROUND.format(background), end="", file=sys.stderr, flush=True)
     try:
         if cipher_dir(homes, username).is_dir():
-            raise SystemExit(run_and_lock(command, home))
-        raise SystemExit(run_sandbox(command))
+            raise SystemExit(run_and_lock(command, carried, home))
+        raise SystemExit(run_sandbox(command, carried))
     finally:
         if tinted:
             print(RESET_BACKGROUND, end="", file=sys.stderr, flush=True)
