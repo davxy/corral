@@ -48,6 +48,7 @@ cat > "$XDG_CONFIG_HOME/corral/config.toml" <<EOF
 homes = "$TMP/homes"
 default_user = "corral"
 network = "none"
+project_users = ["other"]
 EOF
 
 PROJECT="$TMP/project"
@@ -1525,7 +1526,7 @@ keys = set(config).union(*config.get("users", {}).values())
 print(" ".join(sorted(keys)))' "$1" 2>&1
 }
 is 'the example config names every key' \
-   'background default_user env hide homes key_command mounts network shell users vpn wayland' \
+   'background default_user env hide homes key_command mounts network project_users shell users vpn wayland' \
    "$(toml_keys "$(dirname "$CORRAL_BIN")/config.example.toml")"
 
 # The script holds the version. setup.py reads it from there with the pattern
@@ -1813,6 +1814,30 @@ is 'the commands of the section and of the file run' 'section file' "$(user_ran)
 uerr -u other --dry-run
 has   'the line of the file shows the command as written' "$USER_FILE: -e 'Y=\$(touch" "$ERR_OUT"
 hasnt 'and not its output' 'user-secret' "$(printf '%s\n' "$ERR_OUT" | grep -F "$USER_FILE")"
+
+# A project file comes with a repository. The user that it names brings its
+# home, its encrypted home and the output of these commands. So the config
+# names the users that a project file can select, and a flag selects any.
+rm -f "$TMP/per-user/section-ran" "$TMP/per-user/file-ran"
+UPROJECT="$TMP/per-user/project"
+printf 'user = "other"\n' > "$UPROJECT/.corral.toml"
+XDG_CONFIG_HOME="$UCFG" corral_err "$UPROJECT" --dry-run
+isnt 'a project file cannot select a user that the config does not name' '0' "$PSTATUS"
+has  'the refusal names the key' "'project_users'" "$ERR_OUT"
+is   'and the commands of that user do not run' '' "$(user_ran)"
+XDG_CONFIG_HOME="$UCFG" corral_err "$UPROJECT" -u other --dry-run
+is   'a flag can select that user' '0' "$PSTATUS"
+user_config 'project_users = ["other"]'
+is   'a user that project_users names applies' 'other' \
+     "$(XDG_CONFIG_HOME="$UCFG" probe "$UPROJECT" 'echo "$CORRAL_USER"')"
+user_config 'project_users = "other"'
+XDG_CONFIG_HOME="$UCFG" corral_err "$UPROJECT" --dry-run
+isnt 'project_users must be a list' '0' "$PSTATUS"
+user_config
+printf 'user = "corral"\n' > "$UPROJECT/.corral.toml"
+XDG_CONFIG_HOME="$UCFG" corral_err "$UPROJECT" --dry-run
+is   'the default user needs no entry' '0' "$PSTATUS"
+rm "$UPROJECT/.corral.toml"
 
 # 'list' and 'remove' find the homes with the 'homes' of the config, and the
 # user is known before its section is read. A typo would do nothing.

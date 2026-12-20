@@ -720,9 +720,23 @@ def bind_args(source, target, mode):
 
 
 def choose_user(config, project, args):
-    username = args.user or project.get("user") or config.get("default_user") or DEFAULT_USER
+    """The user of -u, else of the project file, else of the config.
+
+    The project file comes with a repository, and the user that it names brings
+    its home, its encrypted home and the output of its commands. So only the
+    config can let a project file select a user other than the default.
+    """
+    default = config.get("default_user") or DEFAULT_USER
+    username = args.user or project.get("user") or default
     if not USERNAME_RE.match(username):
         raise SystemExit(f"invalid user '{username}': expected {USERNAME_RE.pattern}")
+    allowed = config.get("project_users", [])
+    if not isinstance(allowed, list):
+        raise SystemExit(f"'project_users' in '{CONFIG_PATH}' must be a list")
+    if not args.user and username != default and username not in allowed:
+        raise SystemExit(f"refusing the user '{username}' of '{PROJECT_FILE}': "
+                         f"'project_users' in '{CONFIG_PATH}' does not name it.\n"
+                         f"Pass it as '-u {username}', or add it to 'project_users'.")
     return username
 
 

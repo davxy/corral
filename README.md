@@ -86,6 +86,7 @@ The config is `~/.config/corral/config.toml`, or the same path under
 |-----|---------|
 | `homes` | host directory with one `$HOME` per sandbox user, default `~/.local/share/corral/homes` |
 | `default_user` | user when `-u` is not given, default `corral` |
+| `project_users` | users that a [project file](#the-project-file) can select, besides `default_user` |
 | `network` | `private` (default), `host` or `none`, see [Networking](#networking) |
 | `mounts` | mounts for every sandbox, same syntax as `-m` |
 | `env` | variables for every sandbox, same syntax as `-e` |
@@ -163,7 +164,9 @@ target or name wins.
 The file comes with a repository, so corral trusts it less than the config. It
 expands nothing, `--force` does not apply to it, and corral does not look for
 it in parent directories. An `env` entry needs a value: only `-e NAME` and the
-config forward a host variable. Every start prints what it added:
+config forward a host variable. A `user` other than `default_user` must be in
+`project_users` of the config, because a user brings its home and the output
+of its commands. Every start prints what it added:
 
 ```
 $ corral -p

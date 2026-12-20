@@ -11,6 +11,10 @@ homes = "~/.local/share/corral/homes"
 # User to run as when --user is not given.
 default_user = "corral"
 
+# Users that a .corral.toml can select, besides default_user. The file comes
+# with a repository, and a user brings its home and the output of its commands.
+project_users = ["myproject"]
+
 # "private", "host" or "none".
 network = "private"
 
