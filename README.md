@@ -39,9 +39,9 @@ exit.
 
 ## Install
 
-corral needs `bubblewrap`, `passt` for the default network mode, and Python
-3.11 or newer. `:tmp` mounts need `bubblewrap` 0.11.0 or newer, encrypted
-homes need `cryfs`, and `--vpn` needs `wireguard-tools`.
+corral needs `bubblewrap`, `passt` and `iproute2` for the default network
+mode, and Python 3.11 or newer. `:tmp` mounts need `bubblewrap` 0.11.0 or
+newer, encrypted homes need `cryfs`, and `--vpn` needs `wireguard-tools`.
 
 ```
 sudo pacman -S bubblewrap passt          # Arch
@@ -443,8 +443,8 @@ corral refuses to start inside a sandbox. `env -u CORRAL corral` forces it.
 
 ## Networking
 
-| mode | host loopback services | LAN and internet | binds a host port |
-|------|------------------------|------------------|-------------------|
+| mode | host services | LAN and internet | binds a host port |
+|------|---------------|------------------|-------------------|
 | `private` | unreachable | reachable | no |
 | `host` | reachable | reachable | yes |
 | `none` | unreachable | unreachable | no |
@@ -452,6 +452,12 @@ corral refuses to start inside a sandbox. `env -u CORRAL corral` forces it.
 `private` gives the sandbox its own network stack with `pasta`. corral turns
 off the port forwarding of `pasta` and its map of the host gateway, because
 each of them makes the host loopback reachable.
+
+`pasta` connects from the host to the address that the sandbox asks for. So
+an address of the host, such as the one of `docker0`, reaches every host
+service on `0.0.0.0`, and the network of a bridge reaches its containers and
+VMs. corral refuses these addresses and networks in the sandbox. The LAN of
+an interface with a default route stays reachable.
 
 `host` shares the network of the host. Use it to reach a service on the host
 loopback, or to let the host reach the sandbox.
@@ -525,6 +531,8 @@ boundary against hostile code.
   reads later, such as `.git/hooks`, `.envrc`, a `Makefile`, or a
   `.corral.toml` for the next start.
 - `private` and `host` have full outbound access, the LAN included.
+- Under `private`, an address or a bridge that the host gets after the start,
+  such as a new Docker network, stays reachable from the sandbox.
 - `-n host` reaches a daemon on a TCP port of the host loopback, for example
   `dockerd -H tcp://127.0.0.1:2375`.
 - Anything in a sandbox can use the credentials in its home. After

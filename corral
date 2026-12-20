@@ -6,6 +6,7 @@ import errno
 import filecmp
 import getpass
 import ipaddress
+import json
 import os
 import platform
 import re
@@ -811,6 +812,8 @@ def build_command(sources, project, args, username):
     if network == "private" and not shutil.which("pasta"):
         raise SystemExit("network 'private' needs 'pasta', from the 'passt' package.\n"
                          "Install it, or pass '-n host' to share the host's network.")
+    if network == "private" and not shutil.which("ip"):
+        raise SystemExit("network 'private' needs 'ip', from the 'iproute2' package.")
     if vpn and not shutil.which("wg"):
         raise SystemExit(f"{vpn_origin} needs 'wg', from the wireguard-tools package.")
 
@@ -1018,6 +1021,12 @@ def build_command(sources, project, args, username):
 
     if vpn:
         command = [sys.executable, str(Path(__file__).resolve()), VPN_HELPER, str(vpn)] + command
+    elif network == "private":
+        # The sandbox starts without the capabilities to remove these routes.
+        # Under --vpn it has only the tunnel, and needs none.
+        routes = "\n".join(f"route add prohibit {destination}"
+                           for destination in host_destinations())
+        command = ["sh", "-c", 'echo "$0" | ip -batch - && exec "$@"', routes] + command
 
     if network == "private":
         # pasta forwards ports both ways unless told not to: a port bound on
@@ -1033,6 +1042,36 @@ def build_command(sources, project, args, username):
                    "--no-map-gw", "--dns", "none", "--"] + command
 
     return command
+
+
+def host_destinations():
+    """The addresses of the host, and the networks of its interfaces that have
+    no default route, such as docker0 or virbr0.
+
+    pasta connects from the host to the address that the sandbox asks for. So
+    an address of the host reaches every host service on 0.0.0.0, and the
+    network of a bridge reaches its containers and VMs. The network of an
+    interface with a default route is the LAN. A link-local address does not
+    reach the host through pasta.
+    """
+    upstream = {route.get("dev") for family in ("-4", "-6")
+                for route in ip_json(family, "route", "show", "default")}
+    destinations = set()
+    for interface in ip_json("address", "show"):
+        for entry in interface["addr_info"]:
+            address = ipaddress.ip_interface(f"{entry['local']}/{entry['prefixlen']}")
+            if address.ip.is_loopback or address.ip.is_link_local:
+                continue
+            destinations.add(str(ipaddress.ip_network(address.ip)))
+            if interface["ifname"] not in upstream:
+                destinations.add(str(address.network))
+    return sorted(destinations)
+
+
+def ip_json(*arguments):
+    output = subprocess.run(["ip", "-j", *arguments], stdout=subprocess.PIPE, text=True,
+                            check=True).stdout
+    return json.loads(output)
 
 
 def run_step(command, **options):

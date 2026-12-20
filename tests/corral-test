@@ -1126,6 +1126,39 @@ try:
 except (OSError, IndexError):
     print("closed")' -n private)"
 
+    # pasta connects from the host to the address that the sandbox asks for.
+    # It copies only the address of the upstream interface into its namespace,
+    # where it is local. Through another address of the host, such as the one
+    # of docker0, the sandbox would reach every host service on 0.0.0.0.
+    anyport=$(free_port)
+    python3 -c 'import socket,sys,time
+s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("0.0.0.0", int(sys.argv[1]))); s.listen(8); time.sleep(60)' "$anyport" &
+    ANYPID=$!
+    sleep 0.5
+    hostaddrs=$(ip -4 -o address show scope global | awk '{ sub("/.*", "", $4); printf "%s ", $4 }')
+    answering="import socket
+for address in \"$hostaddrs\".split():
+    try:
+        socket.create_connection((address, $anyport), timeout=3); print(address)
+    except OSError:
+        pass"
+    if [ -n "$(python3 -c "$answering")" ]; then
+        is 'private: no address of the host reaches its services' '' \
+           "$(py "$answering" -n private)"
+    else
+        skip 'private: no address of the host reaches its services' \
+             'the host has no global IPv4 address, or the test listener never came up'
+    fi
+    kill "$ANYPID"
+
+    mkdir -p "$TMP/noip"
+    for tool in python3 bwrap pasta; do ln -s "$(command -v "$tool")" "$TMP/noip/$tool"; done
+    PATH="$TMP/noip" corral_err "$PROJECT" -n private --dry-run
+    isnt  'private: a host without ip stops the start' '0' "$PSTATUS"
+    has   'and the message names the package' 'iproute2' "$ERR_OUT"
+    hasnt 'without a traceback' 'Traceback' "$ERR_OUT"
+
     # pasta's default is to bind on the host every port the sandbox binds, and
     # it looks for new ones once a second, so the host side has to wait that
     # long before it can tell a closed port from one not yet forwarded.
@@ -1161,6 +1194,8 @@ else
     skip 'private: the host loopback is unreachable' 'pasta cannot run here'
     skip 'private: an interface beyond loopback exists' 'pasta cannot run here'
     skip 'private: the gateway is not mapped to the host' 'pasta cannot run here'
+    skip 'private: no address of the host reaches its services' 'pasta cannot run here'
+    skip 'private: a host without ip stops the start' 'pasta cannot run here'
     skip 'private: a port bound inside is not bound on the host' 'pasta cannot run here'
     skip 'private: a nameserver on the host loopback draws no warning' 'pasta cannot run here'
 fi
@@ -1249,11 +1284,19 @@ if (umask 077; for name in peer client stranger; do
     }
     (umask 077; client_conf peer > "$VPN/client.conf"; client_conf stranger > "$VPN/stranger.conf")
 
-    # The control: without --vpn, the fake host routes the address itself,
-    # so an answer from the tunnel address below can only come from the
-    # tunnel, and a refusal only from the VPN.
-    is 'fake host: without --vpn, the internet address answers from outside the tunnel' \
-       '198.51.100.1' "$(fake_probe "python3 -c '$whoami' 198.51.100.1")"
+    # The control: the fake host serves the address itself, so an answer from
+    # the tunnel address below can only come from the tunnel, and a refusal
+    # only from the VPN.
+    is 'fake host: the internet address answers on the host network' \
+       '198.51.100.1' "$(fake_probe "python3 -c '$whoami' 198.51.100.1" -n host)"
+    # The address is on an interface of the fake host, as 172.17.0.1 is on
+    # docker0, so pasta would connect to the fake host itself. The network of
+    # the uplink is the LAN, and it stays reachable.
+    is 'private: an address of the host is refused' 'closed' \
+       "$(fake_probe "python3 -c '$whoami' 198.51.100.1")"
+    is 'private: the host addresses and the networks off the uplink are refused' \
+       '10.99.0.0/24 10.99.0.1 192.0.2.1 198.51.100.1' \
+       "$(fake_probe "echo \$(ip route show type prohibit | awk '{ print \$2 }' | sort)")"
     is 'vpn: the sandbox has only the loopback and the tunnel' 'lo wg0' \
        "$(fake_probe "python3 -c '$links'" --vpn "$VPN/client.conf")"
     is 'vpn: the peer answers through the tunnel' '10.99.0.2' \
