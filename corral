@@ -1339,6 +1339,10 @@ def read_project():
                 raise SystemExit(f"'{key}' in '{PROJECT_FILE}' must be a list of strings")
         elif not isinstance(value, str):
             raise SystemExit(f"'{key}' in '{PROJECT_FILE}' must be a string")
+    for spec in project.get("env", []):
+        if "=" not in spec:
+            raise SystemExit(f"refusing '{spec}' in '{PROJECT_FILE}': a project file cannot "
+                             f"forward a host variable.\nPass it as '-e {spec}', or give it a value.")
     if "network" in project and project["network"] not in NETWORKS:
         raise SystemExit(f"invalid network '{project['network']}' in '{PROJECT_FILE}': "
                          f"expected one of {', '.join(NETWORKS)}")

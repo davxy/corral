@@ -1276,9 +1276,13 @@ is 'a file in a parent directory is not read' 'unset' \
 is 'the file is not read without -p' 'unset' \
    "$(inside "$FPROJECT" 'echo "${RUST_LOG:-unset}"')"
 
+# A bare name would let a repository take any host secret, such as a token,
+# and the sandbox can send it out. Only the caller forwards a host value.
 project_file 'env = ["CORRAL_TEST_TOKEN"]'
-is 'a bare name in the file forwards the host value' 'from-host' \
-   "$(CORRAL_TEST_TOKEN=from-host probe "$FPROJECT" 'echo "${CORRAL_TEST_TOKEN:-unset}"')"
+CORRAL_TEST_TOKEN=from-host corral_err "$FPROJECT" --dry-run
+isnt  'a bare name in the file is refused' '0' "$PSTATUS"
+has   'the refusal says why' 'cannot forward a host variable' "$ERR_OUT"
+hasnt 'and the host value goes nowhere' 'from-host' "$ERR_OUT"
 
 project_file 'mounts = ["~"]'
 corral_err "$FPROJECT" --dry-run

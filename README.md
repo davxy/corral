@@ -162,7 +162,8 @@ target or name wins.
 
 The file comes with a repository, so corral trusts it less than the config. It
 expands nothing, `--force` does not apply to it, and corral does not look for
-it in parent directories. Every start prints what it added:
+it in parent directories. An `env` entry needs a value: only `-e NAME` and the
+config forward a host variable. Every start prints what it added:
 
 ```
 $ corral -p
