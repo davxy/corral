@@ -2020,8 +2020,10 @@ XDG_CONFIG_HOME="$MCFG" corral_err "$PROJECT" --dry-run
 isnt 'hide that is not a list is refused' '0' "$PSTATUS"
 
 if [ -S /run/docker.sock ]; then
-    has 'the Docker socket of the host is hidden by default' \
-        '--ro-bind /dev/null /run/docker.sock' "$(cd "$PROJECT" && "$CORRAL_BIN" --dry-run)"
+    is  'the Docker socket of the host is hidden by default' 'refused' \
+        "$(connects "$PROJECT" /run/docker.sock)"
+    has 'and a mount of it gets /dev/null' '--ro-bind /dev/null /run/docker.sock' \
+        "$(cd "$PROJECT" && "$CORRAL_BIN" --dry-run -m /run/docker.sock)"
 else
     skip 'the Docker socket of the host is hidden by default' 'no /run/docker.sock'
 fi
@@ -2045,10 +2047,52 @@ if [ -S "$SYSBUS" ]; then
     fi
     is 'and a mount of the socket does not give it back' 'refused' \
        "$(connects "$PROJECT" "$SYSBUS" -m "$SYSBUS")"
-    has 'the dry run covers it with /dev/null' "--ro-bind /dev/null $SYSBUS" \
-        "$(cd "$PROJECT" && "$CORRAL_BIN" --dry-run)"
+    has 'the dry run covers that mount with /dev/null' "--ro-bind /dev/null $SYSBUS" \
+        "$(cd "$PROJECT" && "$CORRAL_BIN" --dry-run -m "$SYSBUS")"
 else
     skip 'the system bus assertions' 'no /run/dbus/system_bus_socket'
+fi
+
+# The system bus is not the only way in: logind also takes requests on
+# /run/systemd/io.systemd.Login, and each release puts new sockets in /run.
+# A list of them is never complete, so the sandbox gets an empty /run. It
+# keeps the name resolvers and the target of /etc/resolv.conf, or no name
+# resolves.
+LOGIN=/run/systemd/io.systemd.Login
+if [ -S "$LOGIN" ]; then
+    is 'the Varlink socket of logind refuses a connection' 'refused' "$(connects "$PROJECT" "$LOGIN")"
+else
+    skip 'the Varlink socket of logind refuses a connection' "no $LOGIN"
+fi
+resolvers=$(for path in /run/systemd/resolve/io.systemd.Resolve /run/nscd/socket \
+                        /run/avahi-daemon/socket; do [ -S "$path" ] && echo "$path"; done | sort)
+# Not find -type s: it takes the type from the directory, not from the mount.
+sockets='import os, stat
+for root, _, names in os.walk("/run"):
+    for name in names:
+        path = os.path.join(root, name)
+        if stat.S_ISSOCK(os.lstat(path).st_mode):
+            print(path)'
+is 'no socket of the host /run is left but the name resolvers' "$(echo $resolvers)" \
+   "$(echo $(py "$sockets" | sort))"
+if [ -r /etc/resolv.conf ]; then
+    is 'resolv.conf reads as on the host' "$(cat /etc/resolv.conf)" \
+       "$(probe "$PROJECT" 'cat /etc/resolv.conf')"
+else
+    skip 'resolv.conf reads as on the host' 'no /etc/resolv.conf'
+fi
+if [ -d /run/systemd ]; then
+    isnt 'a flag can still mount a path of the host /run' '' \
+         "$(probe "$PROJECT" 'ls -A /run/systemd' -m /run/systemd)"
+    project_file 'mounts = ["/run/systemd:/tmp/systemd"]'
+    corral_err "$FPROJECT" --dry-run
+    isnt 'a project file cannot' '0' "$PSTATUS"
+    has  'that refusal names /run' "corral hides '/run'" "$ERR_OUT"
+    project_file
+else
+    skip 'a flag can still mount a path of the host /run' 'no /run/systemd'
+    skip 'a project file cannot' 'no /run/systemd'
+    skip 'that refusal names /run' 'no /run/systemd'
 fi
 
 

@@ -276,13 +276,17 @@ Hidden:
   directory, because that shows it again. `--force` lifts this for `-m` and
   `-p`.
 - `$XDG_RUNTIME_DIR`, which holds the sockets of the ssh and gpg agents.
-- The sockets of Docker, containerd, podman, libvirt and pcscd, and the files
-  under the `hide` key. corral covers them with `/dev/null`. Access to the
-  Docker socket is root on the host.
-- The system D-Bus. polkit takes a process in the sandbox for your active
-  session, so logind would power off, reboot or suspend the host for it, and
-  UDisks2 would mount a disk. `systemctl`, `timedatectl` and `udisksctl` do
-  not work inside.
+- `/run`, where the system daemons keep their sockets. The sandbox gets an
+  empty one with the sockets of the name resolvers, the targets of the links
+  in `/etc`, such as `/etc/resolv.conf`, and the links at its top. The system
+  D-Bus and the Varlink sockets of systemd go with it. polkit takes a process
+  in the sandbox for your active session, so logind would power off, reboot
+  or suspend the host for it, and UDisks2 would mount a disk. `systemctl`,
+  `timedatectl` and `udisksctl` do not work inside.
+- The sockets of Docker, containerd, podman, libvirt, pcscd, LXD and Incus,
+  and the files under the `hide` key. corral covers them with `/dev/null`,
+  also where a mount shows them again. Access to the Docker socket is root on
+  the host.
 - Your environment variables, except the few that
   [Environment variables](#environment-variables) lists. `PATH` entries under
   your real home.
@@ -528,8 +532,8 @@ boundary against hostile code.
 - An encrypted home is in clear on the host while a sandbox of the user runs.
 - `none` still resolves names through the unix socket of the host resolver.
 - Under `--vpn`, a host daemon that the sandbox reaches through a unix
-  socket can still send traffic by the host network. corral hides only the
-  name resolvers. Add others under `hide`.
+  socket outside `/run` can still send traffic by the host network. Add its
+  socket under `hide`.
 - The hostname `corral` does not resolve when `nsswitch.conf` puts `resolve`
   before `files`. Some tools warn.
 

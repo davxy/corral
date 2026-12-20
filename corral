@@ -54,7 +54,7 @@ DEFAULT_NETWORK = "private"
 # Sockets through which anyone can have a name resolved from the host network:
 # systemd-resolved directly, nscd and avahi. The system bus, the other way to
 # systemd-resolved, is in HIDDEN. Under --vpn, such a lookup would leave
-# outside the tunnel.
+# outside the tunnel, so only without it do they come back into /run.
 RESOLVERS = (
     "/run/systemd/resolve/io.systemd.Resolve",
     "/run/nscd/socket",
@@ -108,14 +108,20 @@ HOST_ENV = ("TERM", "COLORTERM", "LANG", "LANGUAGE", "TZ", "XDG_RUNTIME_DIR")
 # host. A read-only bind does not stop connect(), so /dev/null goes on top.
 # The system bus is here because polkit takes a process in the sandbox for the
 # active session of the caller, and logind then powers off, reboots or
-# suspends the host for it.
+# suspends the host for it. logind also has a socket of its own, and each
+# release adds sockets to /run, so all of /run goes, and run_entries brings
+# back what the sandbox needs. The sockets in /run stay here for a mount that
+# shows them again.
 HIDDEN = (
+    "/run",
     "/run/docker.sock",
     "/run/containerd/containerd.sock",
     "/run/podman/podman.sock",
     "/run/libvirt/libvirt-sock",
     "/run/pcscd/pcscd.comm",
     "/run/dbus/system_bus_socket",
+    "/var/snap/lxd/common/lxd/unix.socket",
+    "/var/lib/incus/unix.socket",
 )
 
 # The sandbox shares the terminal of the caller. TIOCSTI types into its input,
@@ -635,6 +641,21 @@ def hidden_paths(sources, extra):
     return files, directories
 
 
+def run_entries(resolvers):
+    """The links and the files of the host /run that the sandbox keeps.
+
+    A link at the top, such as /run/current-system on NixOS, points out of
+    /run, where the sandbox sees the target anyway, or into it, where nothing
+    is left. A link in /etc, such as resolv.conf, needs its target.
+    """
+    run = Path("/run")
+    links = [entry for entry in sorted(run.iterdir()) if entry.is_symlink()]
+    targets = [link.resolve() for link in sorted(Path("/etc").iterdir()) if link.is_symlink()]
+    kept = [target for target in targets if run in target.parents]
+    kept += [Path(resolver) for resolver in resolvers]
+    return links, [path for path in kept if path.exists()]
+
+
 def hide_targets(hidden, layers):
     """Where HIDDEN shows inside the sandbox.
 
@@ -851,6 +872,13 @@ def build_command(sources, project, args, username):
     for directory in hidden_directories:
         command += ["--tmpfs", str(directory)]
         layers.append((None, directory))
+    if Path("/run") in hidden_directories:
+        links, kept = run_entries(() if vpn else RESOLVERS)
+        for link in links:
+            command += ["--symlink", os.readlink(link), str(link)]
+        for path in kept:
+            command += ["--ro-bind", str(path), str(path)]
+            layers.append((path, path))
     command += ["--tmpfs", "/tmp", "--tmpfs", "/var/tmp"]
     layers += [(None, Path("/tmp")), (None, Path("/var/tmp"))]
     if RUNTIME_DIR.is_dir():
