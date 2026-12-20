@@ -1003,9 +1003,11 @@ for mode in $modes; do
     fi
 done
 
-# Ubuntu confines pasta with AppArmor, and the kernel clears the parent-death
-# signal at the exec into the profile. This pasta clears it in the same way,
-# so that a host without AppArmor checks it too.
+# Ubuntu confines pasta with AppArmor. The kernel clears the parent-death
+# signal at the exec into the profile, and the profile does not let pasta send
+# the parent-death signal of its child. This pasta does the same, so that a
+# host without AppArmor checks it too: it clears its own signal, and it starts
+# the command under a process that does not die with it.
 if [[ " $modes " == *" private "* ]]; then
     mkdir -p "$TMP/confined"
     cat > "$TMP/confined/pasta" <<EOF
@@ -1013,7 +1015,10 @@ if [[ " $modes " == *" private "* ]]; then
 import ctypes, os, sys
 PR_SET_PDEATHSIG = 1
 ctypes.CDLL(None).prctl(PR_SET_PDEATHSIG, 0)
-os.execv("$(command -v pasta)", ["pasta"] + sys.argv[1:])
+command = sys.argv.index("--") + 1
+middle = [sys.executable, "-c",
+          "import subprocess, sys; sys.exit(subprocess.run(sys.argv[1:]).returncode)"]
+os.execv("$(command -v pasta)", ["pasta"] + sys.argv[1:command] + middle + sys.argv[command:])
 EOF
     chmod +x "$TMP/confined/pasta"
     (cd "$PROJECT" && PATH="$TMP/confined:$PATH" exec "$CORRAL_BIN" -p -n private sleep 31700) \
