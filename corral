@@ -587,6 +587,9 @@ def scaffold(target, tmpfs_roots):
     emitted before the sandbox's own. '-m src:/data' replaces '/' to create
     '/data'; run after '--tmpfs /home' that would bury it and put the host's
     real home back in its place, read only but entirely readable.
+
+    A link comes back as a link: a bind would show its target, also where that
+    is hidden.
     """
     if any(target == root or root in target.parents for root in tmpfs_roots):
         return []
@@ -598,7 +601,10 @@ def scaffold(target, tmpfs_roots):
     tmpfs_roots.append(parent)
     args = ["--tmpfs", str(parent)]
     for child in sorted(parent.iterdir()):
-        args += ["--ro-bind", str(child), str(child)]
+        if child.is_symlink():
+            args += ["--symlink", os.readlink(child), str(child)]
+        else:
+            args += ["--ro-bind", str(child), str(child)]
     return args
 
 

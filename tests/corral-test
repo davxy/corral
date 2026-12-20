@@ -846,6 +846,23 @@ is '/proc still works' 'corral' \
    "$(probe "$PROJECT" 'cat /proc/sys/kernel/hostname' -m "$TMP/sibling:/newtop")"
 is 'the invented root is not writable' 'ro' \
    "$(probe "$PROJECT" 'touch /stray 2>/dev/null && echo rw || echo ro' -m "$TMP/sibling:/newtop")"
+# A bind of an entry that is a link binds the target of the link, also in a
+# directory that corral hides. The host can hold such a link, or an earlier
+# sandbox can plant one. As a link, it shows only what the sandbox shows.
+mkdir -p "$VISIBLE/invented" "$HOMETMP/linked"
+echo hidden > "$HOMETMP/linked/file"
+echo shown > "$VISIBLE/invented/plain"
+ln -sfn "$HOMETMP/linked" "$VISIBLE/invented/hidden-link"
+ln -sfn plain "$VISIBLE/invented/shown-link"
+invented() { probe "$PROJECT" "cat '$VISIBLE/invented/$1' 2>/dev/null || echo gone" \
+                   -m "$TMP/sibling:$VISIBLE/invented/new"; }
+if [ "$(invented plain)" != shown ]; then
+    skip 'a link next to an invented mount point' "the sandbox does not show $VISIBLE; set CORRAL_TEST_VISIBLE"
+else
+    is 'a link next to an invented mount point shows no hidden path' 'gone' \
+       "$(invented hidden-link/file)"
+    is 'and a link to a path that the sandbox shows still works' 'shown' "$(invented shown-link)"
+fi
 if [ -n "${XDG_RUNTIME_DIR:-}" ]; then
     case "$XDG_RUNTIME_DIR" in
     /run/*)
