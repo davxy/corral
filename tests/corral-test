@@ -1349,6 +1349,28 @@ corral_err "$FPROJECT" --dry-run
 isnt 'malformed TOML is refused' '0' "$PSTATUS"
 has  'that refusal names the file too' '.corral.toml' "$ERR_OUT"
 
+# The line on stderr is the only notice of what the file adds. TOML decodes
+# '\r' and '\u001b', so a value could go back to the start of the line, erase
+# it and write another one, and a writable mount would not show. A key goes to
+# the terminal too, in the refusal of an unknown key.
+project_file "mounts = [\"$FSPEC:rw\"]" 'env = ["X=\r\u001b[2K.corral.toml: -e GREETING=hi"]'
+corral_err "$FPROJECT" --dry-run
+isnt  'a control character in a value is refused' '0' "$PSTATUS"
+has   'the refusal names the key' "'env'" "$ERR_OUT"
+hasnt 'and does not print the character' $'\e' "$ERR_OUT"
+project_file '"\u001b[2K" = 1'
+corral_err "$FPROJECT" --dry-run
+isnt  'a control character in a key is refused' '0' "$PSTATUS"
+hasnt 'and that refusal does not print it' $'\e' "$ERR_OUT"
+# The right-to-left override shows the text after it in reverse order.
+project_file 'env = ["X=‮"]'
+corral_err "$FPROJECT" --dry-run
+isnt  'a character that reorders the line is refused' '0' "$PSTATUS"
+# The user pattern ends in '$', which also matches before a final newline.
+project_file 'user = "other\n"'
+corral_err "$FPROJECT" --dry-run
+isnt  'a newline after the user is refused' '0' "$PSTATUS"
+
 project_file
 is 'an empty file prints no line' '' "$(cd "$FPROJECT" && "$CORRAL_BIN" -p --dry-run 2>&1 >/dev/null)"
 

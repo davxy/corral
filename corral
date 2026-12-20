@@ -1312,6 +1312,13 @@ def read_project():
     if not path.is_file():
         return {}
     project = read_table(path, f"'{PROJECT_FILE}'")
+    # The file and its refusals print on the terminal, where an escape, a
+    # carriage return or a right-to-left override can hide a mount.
+    for key, value in project.items():
+        texts = [key] + (value if isinstance(value, list) else [value])
+        if not all(text.isprintable() for text in texts if isinstance(text, str)):
+            raise SystemExit(f"refusing {ascii(key)} in '{PROJECT_FILE}': it holds a character "
+                             f"that does not print, which can hide what the file asks for")
     if "force" in project:
         raise SystemExit(f"refusing 'force' from '{PROJECT_FILE}': only the command line can "
                          f"lift the guard on the home directory and '/'.")
