@@ -1409,6 +1409,27 @@ else
     skip 'that refusal names the runtime directory' 'XDG_RUNTIME_DIR is not set'
 fi
 
+# The sandbox gets its own /proc. The host one shows the processes of the
+# caller and their command lines, and a secret can be in a command line. A
+# flag can still bind it, because the caller wrote it.
+sleep 31702 &
+HOSTPID=$!
+cmdline() { probe "$PROJECT" "xargs -0 echo 2>/dev/null < $1/$HOSTPID/cmdline || echo gone" "${@:2}"; }
+is 'the sandbox /proc does not show a host process' 'gone' "$(cmdline /proc)"
+is 'a bind of the host /proc shows its command line' 'sleep 31702' \
+   "$(cmdline /tmp/hostproc -m /proc:/tmp/hostproc)"
+kill "$HOSTPID"
+ln -sfn /proc "$FPROJECT/procs"
+for spec in /proc:/tmp/hostproc /proc/self:/tmp/self ./procs:/tmp/hostproc; do
+    project_file "mounts = [\"$spec\"]"
+    corral_err "$FPROJECT" --dry-run
+    isnt "the host /proc is refused from the file: $spec" '0' "$PSTATUS"
+    has  "the refusal names /proc: $spec" "corral hides '/proc'" "$ERR_OUT"
+done
+corral_err "$FPROJECT" --force --dry-run
+isnt '--force does not lift the /proc refusal' '0' "$PSTATUS"
+rm "$FPROJECT/procs"
+
 project_file 'force = true'
 corral_err "$FPROJECT" --dry-run
 isnt 'a force key is refused' '0' "$PSTATUS"
