@@ -197,6 +197,11 @@ def parse_env(spec):
     return name, os.environ[name]
 
 
+def host_env():
+    return {name: value for name, value in os.environ.items()
+            if name in HOST_ENV or name.startswith("LC_")}
+
+
 def wayland_display(origin):
     display = os.environ.get("WAYLAND_DISPLAY")
     if not display:
@@ -900,9 +905,8 @@ def build_command(sources, project, args, username):
     path = ":".join([f"{guest_home}/.local/bin", f"{guest_home}/.cargo/bin"] + inherited)
 
     command += ["--clearenv"]
-    for name, value in os.environ.items():
-        if name in HOST_ENV or name.startswith("LC_"):
-            command += ["--setenv", name, value]
+    for name, value in host_env().items():
+        command += ["--setenv", name, value]
     command += [
         "--setenv", "HOME", str(guest_home),
         "--setenv", "USER", username,
@@ -1029,7 +1033,10 @@ def run_sandbox(command):
     for signum in (signal.SIGINT, signal.SIGQUIT):
         signal.signal(signum, lambda *_: None)
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(128 + signal.SIGTERM))
-    status = subprocess.run(command, preexec_fn=die_with_parent).returncode
+    # bwrap is pid 1 of the sandbox, and /proc/1/environ shows what it got from
+    # execve, whatever --clearenv does after. PATH lets each step find the next.
+    launch = {**host_env(), "PATH": os.environ.get("PATH", os.defpath)}
+    status = subprocess.run(command, env=launch, preexec_fn=die_with_parent).returncode
     return 128 - status if status < 0 else status
 
 

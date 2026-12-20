@@ -162,6 +162,17 @@ is 'XDG_CONFIG_HOME is dropped' 'unset' \
 is 'any other host variable stays on the host' 'unset' \
    "$(CORRAL_TEST_HOST_ONLY=/host/bin/editor \
       probe "$PROJECT" 'echo "${CORRAL_TEST_HOST_ONLY:-unset}"')"
+# bwrap is pid 1 of the sandbox, and /proc/1/environ shows the environment that
+# bwrap started with, before --clearenv. Every process inside can read it.
+environ='tr "\0" "\n" < /proc/1/environ | grep -q "^CORRAL_TEST_HOST_ONLY=" && echo present || echo absent'
+is 'also in the environment that pid 1 started with' 'absent' \
+   "$(CORRAL_TEST_HOST_ONLY=token probe "$PROJECT" "$environ")"
+if pasta --config-net --no-map-gw --quiet -- /bin/true >/dev/null 2>&1; then
+    is 'also under the private network, where pasta starts bwrap' 'absent' \
+       "$(CORRAL_TEST_HOST_ONLY=token probe "$PROJECT" "$environ" -n private)"
+else
+    skip 'also under the private network, where pasta starts bwrap' 'pasta cannot run here'
+fi
 # Without these, programs cannot draw on the terminal, read UTF-8 or show the
 # local time.
 is 'the terminal, locale and runtime variables get in' \
@@ -1211,6 +1222,8 @@ if (umask 077; for name in peer client stranger; do
     is 'vpn: the sandbox holds no capabilities' '0000000000000000' \
        "$(fake_probe "awk '/^CapEff:/ { print \$2 }' /proc/self/status" --vpn "$VPN/client.conf")"
     is 'vpn: PostUp never ran' 'absent' "$([ -e "$VPN/post-up-ran" ] && echo ran || echo absent)"
+    is 'vpn: pid 1 started without the host variables' 'absent' \
+       "$(CORRAL_TEST_HOST_ONLY=token fake_probe "$environ" --vpn "$VPN/client.conf")"
 else
     skip 'vpn: every assertion on the fake host' \
          'wg, pasta, or the dummy and WireGuard interfaces in a user namespace are missing'
