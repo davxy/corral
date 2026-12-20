@@ -264,6 +264,8 @@ Hidden:
   ssh and gpg keys and the tokens of your tools. Read-only is not enough,
   because an agent can read them and send them out. Only the sandbox home and
   the path down to the project are left.
+- `$XDG_CONFIG_HOME` where it is not in your home. It holds the corral config,
+  whose `$(...)` values run on the host.
 - Each directory under the `hide` key, in the same way. With
   `hide = ["/mnt/ssd/develop"]`, a project there does not see the projects
   next to it. corral refuses a mount or a project in a parent of a hidden

@@ -595,10 +595,11 @@ def hidden_paths(sources, extra):
 
     Links are resolved, because bwrap refuses to mount on one, and /home is
     one on Fedora Atomic. The real home is hidden also when it is not under
-    /home, such as /root.
+    /home, such as /root, and so is XDG_CONFIG_HOME outside the home: the
+    corral config in it runs its commands on the host.
     """
     files, directories = [], []
-    for spec in HIDDEN + ("/home", "~") + tuple(config_hide(sources)) + extra:
+    for spec in HIDDEN + ("/home", "~", str(XDG_CONFIG_HOME)) + tuple(config_hide(sources)) + extra:
         path = Path(spec).expanduser().resolve()
         # bwrap cannot mount on a path in a directory that the caller cannot
         # read, such as /run/containerd. A path that the caller cannot open

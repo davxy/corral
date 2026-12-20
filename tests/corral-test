@@ -2011,6 +2011,20 @@ else
     # /var/home/<user> or /root, stayed readable.
     is 'a real home outside /home is hidden' 'gone' \
        "$(HOME="$ZONE/realhome" reads "$ZONE/realhome/file")"
+
+    # The config directory holds the tokens of the tools, and the corral config
+    # runs its '$(...)' on the host at every start. In the home it is hidden
+    # with the home. Elsewhere, a project file could mount it writable.
+    XCFG="$ZONE/xdg"
+    mkdir -p "$XCFG/corral"
+    cp "$XDG_CONFIG_HOME/corral/config.toml" "$XCFG/corral/"
+    echo token > "$XCFG/token"
+    is 'a config directory outside the home is hidden' 'gone' \
+       "$(XDG_CONFIG_HOME="$XCFG" reads "$XCFG/token")"
+    project_file "mounts = [\"$XCFG/corral:/tmp/c:rw\"]"
+    XDG_CONFIG_HOME="$XCFG" corral_err "$FPROJECT" --dry-run
+    isnt 'and a project file cannot mount it' '0' "$PSTATUS"
+    project_file
 fi
 
 mount_config 'hide = ["/"]'
