@@ -322,6 +322,20 @@ is 'the sandbox home is a real host write' 'kept' "$(cat "$TMP/homes/corral/stat
 probe "$PROJECT" 'echo elsewhere > "$HOME/state"' -u other >/dev/null
 is 'a second user writes to a second home' 'elsewhere' "$(cat "$TMP/homes/other/state" 2>&1)"
 is 'the first home is untouched by it' 'kept' "$(cat "$TMP/homes/corral/state" 2>&1)"
+# corral copies the files of /etc/skel into the home on the host, at each
+# start, and the sandbox can leave a link there. A copy through the link would
+# create a file where the sandbox cannot write, such as in the real home.
+skel=$(find /etc/skel -maxdepth 1 -type f -printf '%f\n' | head -1)
+if [ -n "$skel" ]; then
+    probe "$PROJECT" "rm -f ~/$skel; ln -s '$TMP/planted' ~/$skel" >/dev/null
+    probe "$PROJECT" true >/dev/null 2>&1
+    is 'the next start does not copy /etc/skel through a link in the home' 'absent' \
+       "$([ -e "$TMP/planted" ] && echo there || echo absent)"
+    rm -f "$TMP/homes/corral/$skel" "$TMP/planted"
+else
+    skip 'the next start does not copy /etc/skel through a link in the home' \
+         '/etc/skel holds no file'
+fi
 # The write grant on the start directory is explicit. Without -p, corral
 # binds no host directory and starts the shell in the sandbox home, so a start
 # in the parent of every project, or in a checkout nobody read, hands the

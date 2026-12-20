@@ -558,15 +558,21 @@ def seed_home(home):
     """Give a fresh sandbox home the shell files the distribution ships.
 
     Without them the prompt has no colours, no history and no completion, and
-    there is nowhere obvious to put a variable that every session needs.
+    there is nowhere obvious to put a variable that every session needs. The
+    sandbox can leave a link in its home, and an exclusive create does not
+    follow it.
     """
     skeleton = Path("/etc/skel")
     if not skeleton.is_dir():
         return
     for entry in skeleton.iterdir():
-        target = home / entry.name
-        if entry.is_file() and not target.exists():
-            shutil.copy(entry, target)
+        if not entry.is_file():
+            continue
+        try:
+            with open(home / entry.name, "xb") as copy:
+                copy.write(entry.read_bytes())
+        except FileExistsError:
+            pass
 
 
 def scaffold(target, tmpfs_roots):
