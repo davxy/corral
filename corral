@@ -623,17 +623,63 @@ def scaffold(target, tmpfs_roots):
     return args
 
 
+def mount_table():
+    """(device, root, mount point) of each mount, from /proc/self/mountinfo.
+
+    The file writes a space, a tab, a newline and a backslash in a path as an
+    octal escape. A name that is not UTF-8 stays as the bytes that os gives.
+    """
+    def path(field):
+        return Path(re.sub(r"\\([0-7]{3})", lambda escape: chr(int(escape[1], 8)), field))
+
+    table = []
+    for line in Path("/proc/self/mountinfo").read_text(errors="surrogateescape").splitlines():
+        fields = line.split()
+        table.append((fields[2], path(fields[3]), path(fields[4])))
+    return table
+
+
+def mount_aliases(path, table):
+    """The other paths at which a mount of TABLE shows the data at PATH.
+
+    A tmpfs or a /dev/null covers one mount point, and the root bind brings in
+    every mount. A btrfs top level mounted for backups, or a bind of /run at
+    /var/run, shows the same data again. Such a mount has the device of the
+    mount that holds PATH, and a root that holds the data or is inside it.
+    The mounts under PATH are not followed: what ~/media shows can come from
+    /data/media, which is no secret.
+    """
+    holders = [mount for mount in table if mount[2] == path or mount[2] in path.parents]
+    # The deepest one shows PATH, and of a stack of mounts the last one.
+    device, root, point = max(reversed(holders), key=lambda mount: len(mount[2].parts))
+    data = root / path.relative_to(point)
+    aliases = []
+    for other_device, other_root, other_point in table:
+        if other_device != device:
+            continue
+        if other_root == data or other_root in data.parents:
+            aliases.append(other_point / data.relative_to(other_root))
+        elif data in other_root.parents:
+            aliases.append(other_point)
+    return [alias for alias in aliases if alias != path]
+
+
 def hidden_paths(sources, extra):
     """The files and the directories to hide, EXTRA included.
 
     Links are resolved, because bwrap refuses to mount on one, and /home is
     one on Fedora Atomic. The real home is hidden also when it is not under
     /home, such as /root, and so is XDG_CONFIG_HOME outside the home: the
-    corral config in it runs its commands on the host.
+    corral config in it runs its commands on the host. Each of them, and each
+    scratch directory, is hidden also where another mount shows it.
     """
+    specs = HIDDEN + ("/home", "~", str(XDG_CONFIG_HOME)) + tuple(config_hide(sources)) + extra
+    paths = [Path(spec).expanduser().resolve() for spec in specs]
+    table = mount_table()
+    paths += [alias for path in paths + [scratch.resolve() for scratch in SCRATCH]
+              for alias in mount_aliases(path, table)]
     files, directories = [], []
-    for spec in HIDDEN + ("/home", "~", str(XDG_CONFIG_HOME)) + tuple(config_hide(sources)) + extra:
-        path = Path(spec).expanduser().resolve()
+    for path in paths:
         # bwrap cannot mount on a path in a directory that the caller cannot
         # read, such as /run/containerd. A path that the caller cannot open
         # needs no hiding.

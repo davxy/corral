@@ -287,6 +287,12 @@ Hidden:
   and the files under the `hide` key. corral covers them with `/dev/null`,
   also where a mount shows them again. Access to the Docker socket is root on
   the host.
+- Each of these, and the host `/tmp`, `/var/tmp` and `$XDG_RUNTIME_DIR`,
+  where a second mount on the host shows it, such as a btrfs top level
+  mounted for backups or a bind of `/run` at `/var/run`. A bind of
+  `~/work` at `/srv/work` is hidden too; `-m /srv/work` shows it. corral
+  reads the mounts at the start, and does not hide a mount that the host
+  makes later.
 - Your environment variables, except the few that
   [Environment variables](#environment-variables) lists. `PATH` entries under
   your real home.

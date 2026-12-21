@@ -2347,6 +2347,76 @@ else
     XDG_CONFIG_HOME="$XCFG" corral_err "$FPROJECT" --dry-run
     isnt 'and a project file cannot mount it' '0' "$PSTATUS"
     project_file
+
+    # The root bind brings in every host mount, and a tmpfs or a /dev/null
+    # covers one mount point. A second mount of the same data, such as a btrfs
+    # top level mounted for backups or a bind of /run at /var/run, showed the
+    # hidden data at its own path. A mount namespace of the test stands in for
+    # such a host. Not an outer bwrap: AppArmor on Ubuntu stops a bwrap inside
+    # bwrap. The first user namespace maps root, because mount(8) refuses any
+    # other user. The second one maps the caller back for corral.
+    ALIASED="$TMP/aliased-corral"
+    # aliased SOURCE ALIAS - write ALIASED, a corral that starts where the host
+    # mounts SOURCE a second time at ALIAS.
+    aliased() {
+        mkdir -p "$2"
+        cat > "$ALIASED" <<EOF
+#!/bin/sh
+exec unshare --user --map-root-user --mount sh -c '
+    mount --rbind "\$0" "\$1" && shift &&
+    exec unshare --user --map-user=$(id -u) --map-group=$(id -g) "$CORRAL_BIN" "\$@"
+' '$1' '$2' "\$@"
+EOF
+        chmod +x "$ALIASED"
+    }
+    aliased "$ZONE/other" "$VISIBLE/alias-other"
+    if ! "$ALIASED" --help >/dev/null 2>&1; then
+        skip 'the second mount assertions' 'no user namespace with its own mounts here'
+    else
+        is 'a second mount of a directory that is not hidden still shows' 'secret' \
+           "$(CORRAL_BIN=$ALIASED reads "$VISIBLE/alias-other/secret")"
+        mount_config "hide = [\"$ZONE/other/secret\"]"
+        is 'a hidden file does not show through a second mount of its directory' 'gone' \
+           "$(CORRAL_BIN=$ALIASED XDG_CONFIG_HOME="$MCFG" reads "$VISIBLE/alias-other/secret")"
+
+        mkdir -p "$HOMETMP/aliased"
+        echo home-secret > "$HOMETMP/aliased/file"
+        homes=$(dirname "$HOST_HOME")
+        if [ "$homes" != / ]; then
+            aliased "$homes" "$VISIBLE/alias-homes"
+            is 'the real home does not show through a second mount of its parent' 'gone' \
+               "$(CORRAL_BIN=$ALIASED reads "$VISIBLE/alias-homes/${HOMETMP#"$homes/"}/aliased/file")"
+            CORRAL_BIN=$ALIASED corral_err "$PROJECT" -m "$VISIBLE" --dry-run
+            isnt 'a mount of a parent of that second mount is refused' '0' "$PSTATUS"
+            has  'and the refusal names it' "$VISIBLE/alias-homes" "$ERR_OUT"
+        else
+            skip 'the real home does not show through a second mount of its parent' 'the home is in /'
+        fi
+        aliased "$HOMETMP/aliased" "$VISIBLE/alias-in"
+        is 'a directory of the home does not show through a second mount of it' 'gone' \
+           "$(CORRAL_BIN=$ALIASED reads "$VISIBLE/alias-in/file")"
+
+        aliased /run "$VISIBLE/alias-run"
+        is 'the host /run does not show through a second mount of it' '' \
+           "$(CORRAL_BIN=$ALIASED probe "$PROJECT" "ls -A '$VISIBLE/alias-run'")"
+        # The scratch directories are not hidden, but a tmpfs replaces them: the
+        # host /tmp holds the X11 socket and the runtime directory the agents.
+        mkdir -p "$ZONE/runtime"
+        echo agent > "$ZONE/runtime/agent"
+        aliased "$ZONE/runtime" "$VISIBLE/alias-runtime"
+        is 'the runtime directory does not show through a second mount of it' 'gone' \
+           "$(XDG_RUNTIME_DIR="$ZONE/runtime" CORRAL_BIN=$ALIASED \
+              reads "$VISIBLE/alias-runtime/agent")"
+        case $TMP in
+            /tmp/*)
+                echo scratch > "$TMP/aliased"
+                aliased /tmp "$VISIBLE/alias-tmp"
+                is 'the host /tmp does not show through a second mount of it' 'gone' \
+                   "$(CORRAL_BIN=$ALIASED reads "$VISIBLE/alias-tmp/${TMP#/tmp/}/aliased")" ;;
+            *)
+                skip 'the host /tmp does not show through a second mount of it' 'TMPDIR is set' ;;
+        esac
+    fi
 fi
 
 mount_config 'hide = ["/"]'
