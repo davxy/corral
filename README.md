@@ -283,10 +283,14 @@ Hidden:
   in the sandbox for your active session, so logind would power off, reboot
   or suspend the host for it, and UDisks2 would mount a disk. `systemctl`,
   `timedatectl` and `udisksctl` do not work inside.
-- The sockets of Docker, containerd, podman, libvirt, pcscd, LXD and Incus,
-  and the files under the `hide` key. corral covers them with `/dev/null`,
-  also where a mount shows them again. Access to the Docker socket is root on
-  the host.
+- The sockets of Docker, containerd, podman, libvirt and pcscd, and the
+  files under the `hide` key. corral covers them with `/dev/null`, also where
+  a mount shows them again. Access to the Docker socket is root on the host.
+  The cover is on the file that is there at the start. If the host replaces
+  a file under `hide` while the sandbox runs, as an editor does when it
+  saves, the new file shows. A directory under `hide` stays hidden.
+- `/var/snap/lxd/common/lxd` and `/var/lib/incus`. LXD and Incus keep their
+  sockets there, and a daemon that starts or restarts makes a new socket.
 - Each of these, and the host `/tmp`, `/var/tmp` and `$XDG_RUNTIME_DIR`,
   where a second mount on the host shows it, such as a btrfs top level
   mounted for backups or a bind of `/run` at `/var/run`. A bind of

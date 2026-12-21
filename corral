@@ -116,7 +116,9 @@ HOST_ENV = ("TERM", "COLORTERM", "LANG", "LANGUAGE", "TZ", "XDG_RUNTIME_DIR")
 # suspends the host for it. logind also has a socket of its own, and each
 # release adds sockets to /run, so all of /run goes, and run_entries brings
 # back what the sandbox needs. The sockets in /run stay here for a mount that
-# shows them again.
+# shows them again. LXD and Incus keep theirs elsewhere, and a /dev/null
+# covers only the socket of the start: a daemon that starts or restarts later
+# makes a new one. So their directories go.
 HIDDEN = (
     "/run",
     "/run/docker.sock",
@@ -125,8 +127,8 @@ HIDDEN = (
     "/run/libvirt/libvirt-sock",
     "/run/pcscd/pcscd.comm",
     "/run/dbus/system_bus_socket",
-    "/var/snap/lxd/common/lxd/unix.socket",
-    "/var/lib/incus/unix.socket",
+    "/var/snap/lxd/common/lxd",
+    "/var/lib/incus",
 )
 
 # The sandbox shares the terminal of the caller. TIOCSTI types into its input,

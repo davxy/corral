@@ -2247,6 +2247,66 @@ else
     skip 'that refusal names /run' 'no /run/systemd'
 fi
 
+# The sockets of LXD and Incus are outside /run. A /dev/null over one covers
+# the file that is there at the start. A daemon that starts later makes the
+# socket in the live root bind. A daemon that restarts deletes the socket,
+# and the delete takes the cover away in every namespace. A mount namespace
+# of the test, with a tmpfs on /var, stands in for the host.
+cat > "$TMP/late-host" <<'EOF'
+mount -t tmpfs tmpfs /var || exit 1
+mkdir -p /var/tmp /var/lib/other /var/lib/incus /var/snap/lxd/common/lxd
+listener=
+listen() {
+    python3 -c 'import socket, sys, time
+s = socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(1); time.sleep(60)' "$1" &
+    listener=$!
+    while [ ! -S "$1" ]; do sleep 0.1; done
+}
+eval "$SETUP"
+unshare --user --map-user="$CALLER_UID" --map-group="$CALLER_GID" \
+    "$CORRAL_BIN" -p python3 late.py "$SOCKET" &
+corral=$!
+for _ in $(seq 100); do [ -e started ] && break; sleep 0.1; done
+eval "$CHANGE"
+touch changed
+wait "$corral"
+[ -z "$listener" ] || kill "$listener"
+EOF
+cat > "$PROJECT/late.py" <<'EOF'
+import os, socket, sys, time
+open("started", "w").close()
+for _ in range(100):
+    if os.path.exists("changed"):
+        break
+    time.sleep(0.1)
+try:
+    socket.socket(socket.AF_UNIX).connect(sys.argv[1])
+    print("connected")
+except OSError:
+    print("refused")
+EOF
+# late SOCKET SETUP CHANGE - start a sandbox where the host runs SETUP, run
+# CHANGE as the host once it runs, and print whether it reaches SOCKET.
+late() {
+    rm -f "$PROJECT/started" "$PROJECT/changed"
+    (cd "$PROJECT" && SOCKET=$1 SETUP=$2 CHANGE=$3 CALLER_UID=$(id -u) CALLER_GID=$(id -g) \
+        CORRAL_BIN=$CORRAL_BIN unshare --user --map-root-user --mount sh "$TMP/late-host" \
+        2>/dev/null | grep -x 'connected\|refused')
+}
+if unshare --user --map-root-user --mount true 2>/dev/null; then
+    is 'a socket made after the start in a directory that is not hidden is reached' 'connected' \
+       "$(late /var/lib/other/unix.socket '' 'listen /var/lib/other/unix.socket')"
+    for socket in /var/lib/incus/unix.socket /var/snap/lxd/common/lxd/unix.socket; do
+        is "$socket: made after the start, it refuses a connection" 'refused' \
+           "$(late "$socket" '' "listen $socket")"
+        is "$socket: made again after the start, it refuses a connection" 'refused' \
+           "$(late "$socket" "listen $socket" "kill \$listener; rm $socket; listen $socket")"
+    done
+else
+    skip 'the sockets that a host daemon makes after the start' 'no user namespace with its own mounts here'
+fi
+rm -f "$PROJECT/late.py" "$PROJECT/started" "$PROJECT/changed"
+
 
 section 'hidden directories'
 
