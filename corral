@@ -70,8 +70,8 @@ WG_QUICK_KEYS = ("address", "dns", "mtu", "table", "preup", "postup", "predown",
 # The first argument with which corral runs itself inside pasta; see vpn_helper.
 VPN_HELPER = "--vpn-helper"
 # The first argument with which corral runs itself to start bwrap, and the
-# prefix of the variables that it gives to bwrap; see env_helper.
-ENV_HELPER = "--env-helper"
+# prefix of the variables that it gives to bwrap; see bwrap_helper.
+BWRAP_HELPER = "--bwrap-helper"
 SANDBOX_ENV_PREFIX = "CORRAL_SANDBOX_"
 
 # cryfs takes the passphrase on stdin and asks nothing else, and it does not
@@ -613,11 +613,13 @@ def scaffold(target, tmpfs_roots):
         raise SystemExit(f"cannot mount at '{target}': '{parent}' does not exist on the host")
     tmpfs_roots.append(parent)
     args = ["--tmpfs", str(parent)]
+    # bwrap_helper refuses a source that is not the path it resolves to.
+    resolved = parent.resolve()
     for child in sorted(parent.iterdir()):
         if child.is_symlink():
             args += ["--symlink", os.readlink(child), str(child)]
         else:
-            args += ["--ro-bind", str(child), str(child)]
+            args += ["--ro-bind", Pinned(resolved / child.name), str(child)]
     return args
 
 
@@ -741,8 +743,13 @@ def inside_project(target, project_dir):
     return project_dir is not None and (target == project_dir or project_dir in target.parents)
 
 
+class Pinned(str):
+    """A mount source that bwrap_helper checks again just before bwrap starts,
+    and that bwrap then mounts through an open descriptor."""
+
+
 def bind_args(source, target, mode):
-    return ["--bind" if mode == "rw" else "--ro-bind", str(source), str(target)]
+    return ["--bind" if mode == "rw" else "--ro-bind", Pinned(source), str(target)]
 
 
 def choose_user(config, project, args):
@@ -846,7 +853,7 @@ def build_command(sources, project, args, username):
     wayland, wayland_origin = chosen_wayland(sources, args)
     if wayland:
         display, socket_path = wayland_display(wayland_origin)
-        mounts.append((socket_path, socket_path, "ro"))
+        mounts.append((socket_path.resolve(), socket_path, "ro"))
         variables.append(("WAYLAND_DISPLAY", display))
 
     homes = Path(setting(sources, "homes")[1]).expanduser()
@@ -904,7 +911,7 @@ def build_command(sources, project, args, username):
     # Last of the binds, because the project usually lives under a directory
     # that one of the tmpfs mounts above has just emptied.
     if project_dir:
-        command += ["--bind", str(project_dir), str(project_dir)]
+        command += ["--bind", Pinned(project_dir), str(project_dir)]
         layers.append((project_dir, project_dir))
 
     # Except for a bind inside the project, which that bind would cover.
@@ -920,7 +927,7 @@ def build_command(sources, project, args, username):
     # to throw away reach the host instead.
     for source, target, mode in mounts:
         if mode == "tmp":
-            command += ["--overlay-src", str(source), "--tmp-overlay", str(target)]
+            command += ["--overlay-src", Pinned(source), "--tmp-overlay", str(target)]
             layers.append((source, target))
 
     # After the overlays in turn: '-m /etc::tmp' would otherwise bury these two
@@ -1015,7 +1022,9 @@ def build_command(sources, project, args, username):
     command += (["--", "bash", "-lc", shlex.join(args.command)] if args.command
                 else ["--", shell, "-l"])
 
-    command = [sys.executable, str(Path(__file__).resolve()), ENV_HELPER] + command
+    pins = ",".join(str(index) for index, argument in enumerate(command)
+                    if isinstance(argument, Pinned))
+    command = [sys.executable, str(Path(__file__).resolve()), BWRAP_HELPER, pins] + command
 
     if seccomp:
         # pasta closes every inherited file descriptor, so the filter is opened
@@ -1114,8 +1123,16 @@ def vpn_helper(path, command):
     os.execvp(command[0], command)
 
 
-def env_helper(command):
-    """Exec COMMAND, which is bwrap, with the variables of the sandbox in a memfd.
+def bwrap_helper(pins, command):
+    """Exec COMMAND, which is bwrap, with the mount sources at the indexes PINS
+    open, and with the variables of the sandbox in a memfd.
+
+    corral checked each source by its path, and a process that can write there
+    can put a link in its place after the check. bwrap would mount what the
+    link names. So each source is opened here, refused when it is not the path
+    that corral checked, and given to bwrap as a descriptor. pasta closes every
+    inherited descriptor, so this is done after it. --overlay-src has no form
+    that takes a descriptor, but it takes the path of one in /proc/self/fd.
 
     procfs shows the argv of a process to every uid, and its environment only
     to the same uid. So the variables of the sandbox come in the environment,
@@ -1123,6 +1140,22 @@ def env_helper(command):
     the host, and a project file can set LD_PRELOAD. bwrap runs on the host
     too, so it reads them as arguments from the memfd, and sets them inside.
     """
+    for index in (int(text) for text in pins.split(",") if text):
+        source = command[index]
+        try:
+            descriptor = os.open(source, os.O_PATH)
+        except OSError as error:
+            raise SystemExit(f"cannot mount '{source}': {error.strerror}")
+        opened = os.readlink(f"/proc/self/fd/{descriptor}")
+        if opened != source:
+            raise SystemExit(f"refusing to mount '{source}': it changed after the check, "
+                             f"and is now '{opened}'")
+        os.set_inheritable(descriptor, True)
+        if command[index - 1] == "--overlay-src":
+            command[index] = f"/proc/self/fd/{descriptor}"
+        else:
+            command[index - 1] += "-fd"
+            command[index] = str(descriptor)
     prefix = SANDBOX_ENV_PREFIX.encode()
     arguments, launch = [b"--clearenv"], {}
     for name, value in os.environb.items():
@@ -1745,8 +1778,8 @@ def load_settings(*keys):
 def main():
     if sys.argv[1:2] == [VPN_HELPER]:
         vpn_helper(Path(sys.argv[2]), sys.argv[3:])
-    if sys.argv[1:2] == [ENV_HELPER]:
-        env_helper(sys.argv[2:])
+    if sys.argv[1:2] == [BWRAP_HELPER]:
+        bwrap_helper(sys.argv[2], sys.argv[3:])
 
     parser = argparse.ArgumentParser(
         prog="corral",

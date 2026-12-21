@@ -847,6 +847,16 @@ is '/proc still works' 'corral' \
    "$(probe "$PROJECT" 'cat /proc/sys/kernel/hostname' -m "$TMP/sibling:/newtop")"
 is 'the invented root is not writable' 'ro' \
    "$(probe "$PROJECT" 'touch /stray 2>/dev/null && echo rw || echo ro' -m "$TMP/sibling:/newtop")"
+# Under a link, such as /lib on a merged /usr, the entries next to the mount
+# point have a second path. corral checks each source again against the path
+# that it resolves to, just before bwrap starts.
+linked=$(find /lib/ -mindepth 1 -maxdepth 1 -type d -print -quit)
+if [ -L /lib ] && [ -n "$linked" ]; then
+    is 'a target in a directory under a link mounts' 'shared' \
+       "$(probe "$PROJECT" "cat '$linked/corral-test/file'" -m "$TMP/sibling:$linked/corral-test")"
+else
+    skip 'a target in a directory under a link mounts' '/lib is not a link to a directory'
+fi
 # A bind of an entry that is a link binds the target of the link, also in a
 # directory that corral hides. The host can hold such a link, or an earlier
 # sandbox can plant one. As a link, it shows only what the sandbox shows.
@@ -919,6 +929,51 @@ corral_err "$PROJECT" -u 'Bad Name' --dry-run
 isnt 'an invalid user name is refused' '0' "$PSTATUS"
 corral_err "$PROJECT" -n bogus --dry-run
 isnt 'an unknown network mode is refused' '0' "$PSTATUS"
+
+# corral checks the project and each mount source by path, and bwrap mounts
+# them by path later. A process that can write there, such as a sandbox with
+# -p in a parent directory, can put a link in place of one between the two,
+# and bwrap would mount what the link names. The window is long when a
+# passphrase prompt stands in it. A fake sh, the first step after the checks,
+# makes the change here. A fake bwrap makes it after corral opened the sources.
+RACE="$TMP/race"
+mkdir -p "$HOMETMP/race-target"
+echo hidden > "$HOMETMP/race-target/file"
+# swapper PROGRAM FIRST - a PROGRAM first on PATH that replaces $RACE/path with
+# a link to the hidden directory when its first argument is FIRST, as in the
+# launch, and then runs the real PROGRAM.
+swapper() {
+    rm -rf "$RACE"
+    mkdir -p "$RACE/bin" "$RACE/path"
+    echo mine > "$RACE/path/file"
+    cat > "$RACE/bin/$1" <<EOF
+#!/bin/sh
+[ "\$1" != '$2' ] || [ -L '$RACE/path' ] ||
+    { mv '$RACE/path' '$RACE/moved' && ln -s '$HOMETMP/race-target' '$RACE/path'; }
+exec $(command -v "$1") "\$@"
+EOF
+    chmod +x "$RACE/bin/$1"
+}
+for source in project mount overlay; do
+    case $source in
+        project) dir=$RACE/path; read=$RACE/path/file; flags=() ;;
+        mount)   dir=$PROJECT; read=/tmp/race/file; flags=(-m "$RACE/path:/tmp/race") ;;
+        overlay) dir=$PROJECT; read=/tmp/race/file; flags=(-m "$RACE/path:/tmp/race:tmp") ;;
+    esac
+    if [ "$source" = overlay ] && ! has_overlay_bwrap; then
+        skip 'an overlay source that changes after the check' 'bwrap has no overlay options'
+        continue
+    fi
+    swapper sh -c
+    PATH="$RACE/bin:$PATH" corral_err "$dir" "${flags[@]}" cat "$read"
+    isnt  "$source: a link put in its place after the check stops the start" '0' "$PSTATUS"
+    has   "$source: and the refusal says why" 'changed after the check' "$ERR_OUT"
+    hasnt "$source: the hidden directory never shows" 'hidden' "$ERR_OUT"
+    swapper bwrap --args
+    is "$source: a link put in its place after corral opened it changes nothing" 'mine' \
+       "$(PATH="$RACE/bin:$PATH" probe "$dir" "cat '$read'" "${flags[@]}")"
+done
+rm -rf "$RACE"
 
 
 section 'invocation'
