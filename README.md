@@ -271,11 +271,16 @@ Hidden:
 - `/home`, and your real home where it is not under `/home`. They hold your
   ssh and gpg keys and the tokens of your tools. Read-only is not enough,
   because an agent can read them and send them out. Only the sandbox home and
-  the path down to the project are left.
+  the path down to the project are left. Your real home is `$HOME`, and also
+  the one in the password database: `sudo -E` makes them differ.
 - `$XDG_CONFIG_HOME` where it is not in your home. It holds the corral config,
   whose `$(...)` values run on the host.
 - The `homes` root where it is not in your home. It holds the credentials of
   the other sandbox users.
+- `/var/lib/systemd/coredump` and `/var/crash`, which hold the memory of your
+  crashed programs, `/var/log/journal`, and `/media`, where removable drives
+  are mounted. `coredumpctl` and `journalctl` find nothing inside. To use
+  them, pass `-m /var/lib/systemd/coredump -m /var/log/journal`.
 - Each directory under the `hide` key, in the same way. With
   `hide = ["/mnt/ssd/develop"]`, a project there does not see the projects
   next to it. corral refuses a mount or a project in a parent of a hidden

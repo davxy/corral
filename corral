@@ -9,6 +9,7 @@ import ipaddress
 import json
 import os
 import platform
+import pwd
 import re
 import select
 import shlex
@@ -132,6 +133,10 @@ HIDDEN = (
     "/var/snap/lxd/common/lxd",
     "/var/lib/incus",
 )
+
+# The memory of each crashed process, the journal and the removable drives. The
+# caller can read them, and an agent can send them out, as with the home.
+PRIVATE = ("/var/lib/systemd/coredump", "/var/crash", "/var/log/journal", "/media")
 
 # The sandbox shares the terminal of the caller. TIOCSTI types into its input,
 # and the shell that started corral runs it after corral exits. TIOCLINUX
@@ -276,10 +281,23 @@ def read_vpn(path):
     return "\n".join(config) + "\n", addresses, mtu, resolv
 
 
+def real_homes():
+    """$HOME, and the home of the caller in the password database, which is
+    another one under 'sudo -E' or 'su -m'. A service account can have none
+    there, or '/'."""
+    homes = [str(Path.home())]
+    try:
+        homes.append(pwd.getpwuid(os.getuid()).pw_dir)
+    except KeyError:
+        pass
+    resolved = [Path(home).resolve() for home in homes if home]
+    return [home for home in dict.fromkeys(resolved) if home != Path("/")]
+
+
 def guard_path(path, hidden, force, message, remedy=FORCE_REMEDY):
     if force:
         return
-    if path == Path("/") or path == Path.home().resolve():
+    if path == Path("/") or path in real_homes():
         raise SystemExit(f"{message}: it is the home directory or the filesystem root.\n"
                          f"Everything below it would come along. {remedy}")
     # A bind of the parent would show the hidden directory again. A tmpfs on
@@ -304,7 +322,7 @@ def guard_project_mount(source, hidden_files, hidden_directories, project_dir):
     scratch = [directory.resolve() for directory in SCRATCH]
     exposed = [path for path in hidden_files + scratch if path == source or source in path.parents]
     if not inside_project(source, project_dir):
-        covered = hidden_directories + scratch + [Path.home().resolve(), Path("/proc")]
+        covered = hidden_directories + scratch + real_homes() + [Path("/proc")]
         exposed += [directory for directory in covered
                     if directory == source or directory in source.parents]
     if exposed:
@@ -679,9 +697,9 @@ def hidden_paths(sources, extra):
     and each scratch directory, is hidden also where another mount shows it.
     """
     homes = setting(sources, "homes")[1]
-    specs = (HIDDEN + ("/home", "~", str(XDG_CONFIG_HOME), homes) + tuple(config_hide(sources))
-             + extra)
-    paths = [Path(spec).expanduser().resolve() for spec in specs]
+    specs = (HIDDEN + PRIVATE + ("/home", str(XDG_CONFIG_HOME), homes)
+             + tuple(config_hide(sources)) + extra)
+    paths = [Path(spec).expanduser().resolve() for spec in specs] + real_homes()
     table = mount_table()
     paths += [alias for path in paths + [scratch.resolve() for scratch in SCRATCH]
               for alias in mount_aliases(path, table)]
@@ -1043,9 +1061,9 @@ def build_command(sources, project, args, username):
 
     # The caller's own bin directories are gone with the home, so an entry that
     # points into it would only slow every lookup down.
-    real_home = str(Path.home().resolve())
+    in_home = tuple(f"{home}/" for home in real_homes())
     inherited = [entry for entry in os.environ.get("PATH", "").split(":")
-                 if entry and not entry.startswith(real_home + "/")]
+                 if entry and not entry.startswith(in_home)]
     path = ":".join([f"{guest_home}/.local/bin", f"{guest_home}/.cargo/bin"] + inherited)
 
     environment = {

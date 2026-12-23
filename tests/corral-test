@@ -2495,7 +2495,7 @@ else
     # aliased SOURCE ALIAS - write ALIASED, a corral that starts where the host
     # mounts SOURCE a second time at ALIAS.
     aliased() {
-        mkdir -p "$2"
+        [ -e "$2" ] || mkdir -p "$2"
         cat > "$ALIASED" <<EOF
 #!/bin/sh
 exec unshare --user --map-root-user --mount sh -c '
@@ -2552,6 +2552,66 @@ EOF
             *)
                 skip 'the host /tmp does not show through a second mount of it' 'TMPDIR is set' ;;
         esac
+
+        # systemd-coredump lets the caller read the memory of each crashed
+        # process of the caller, and a browser or a messenger has its tokens
+        # there. The journal and the removable drives are as private, so they
+        # are hidden as the home is, with no 'hide' key. A mount of a stand-in
+        # on /var gives the test a host that has all of them.
+        mkdir -p "$ZONE/var/tmp" "$ZONE/var/log/other"
+        echo secret > "$ZONE/var/log/other/file"
+        aliased "$ZONE/var" /var
+        is 'another directory of /var/log still shows' 'secret' \
+           "$(CORRAL_BIN=$ALIASED reads /var/log/other/file)"
+        for directory in /var/lib/systemd/coredump /var/crash /var/log/journal; do
+            mkdir -p "$ZONE$directory"
+            echo secret > "$ZONE$directory/file"
+            is "$directory is hidden" 'gone' "$(CORRAL_BIN=$ALIASED reads "$directory/file")"
+        done
+        is 'a flag gives one of them back' 'secret' \
+           "$(CORRAL_BIN=$ALIASED reads /var/crash/file -m /var/crash)"
+        if [ -d /media ]; then
+            mkdir -p "$ZONE/media/you/stick"
+            echo secret > "$ZONE/media/you/stick/file"
+            aliased "$ZONE/media" /media
+            is '/media is hidden' 'gone' "$(CORRAL_BIN=$ALIASED reads /media/you/stick/file)"
+        else
+            skip '/media is hidden' 'no /media'
+        fi
+
+        # Under 'sudo -E' or 'su -m', $HOME is not the home of the uid that
+        # runs corral, and that home, such as /root, stayed readable.
+        PWHOME="$ZONE/pwhome"
+        mkdir -p "$PWHOME/bin"
+        echo home-secret > "$PWHOME/file"
+        # passwd_home HOME - a host whose password database gives the caller HOME.
+        passwd_home() {
+            { awk -F: -v uid="$(id -u)" '$3 != uid' /etc/passwd
+              echo "caller:x:$(id -u):$(id -g)::$1:/bin/sh"; } > "$TMP/passwd"
+            aliased "$TMP/passwd" /etc/passwd
+        }
+        passwd_home "$PWHOME"
+        is 'the home in the password database is hidden' 'gone' \
+           "$(CORRAL_BIN=$ALIASED reads "$PWHOME/file")"
+        CORRAL_BIN=$ALIASED corral_err "$PWHOME" --dry-run
+        isnt 'it is refused as the project' '0' "$PSTATUS"
+        CORRAL_BIN=$ALIASED corral_err "$PROJECT" -m "$PWHOME" --dry-run
+        isnt 'and as a mount source' '0' "$PSTATUS"
+        project_file "mounts = [\"$PWHOME/bin\"]"
+        CORRAL_BIN=$ALIASED corral_err "$FPROJECT" --dry-run
+        isnt 'a project file cannot mount a directory in it' '0' "$PSTATUS"
+        hasnt 'and PATH has no directory of it' "$PWHOME" \
+              "$(PATH="$PWHOME/bin:$PATH" CORRAL_BIN=$ALIASED probe "$PROJECT" 'echo "$PATH"')"
+        # A service account can have no home, or '/'. Neither is a directory to
+        # hide, or corral would refuse every project or every mount.
+        passwd_home ''
+        is 'an empty home there hides nothing' 'secret' \
+           "$(CORRAL_BIN=$ALIASED reads "$ZONE/other/secret")"
+        passwd_home /
+        project_file "mounts = [\"$ZONE/other\"]"
+        CORRAL_BIN=$ALIASED corral_err "$FPROJECT" --dry-run
+        is 'and with / there, a project file can still mount' '0' "$PSTATUS"
+        project_file
     fi
 fi
 
