@@ -209,6 +209,8 @@ corral   1.2G  2026-09-19 08:39  plain     /home/you/.local/share/corral/homes/c
 review     0B  never             plain     /home/you/.local/share/corral/homes/review
 ```
 
+The size is `?` when the count takes more than 10 seconds.
+
 `corral remove NAME` deletes a home after a confirmation. To run a program
 called `list`, `remove`, `encrypt` or `check`, put `--` before it.
 
@@ -410,8 +412,9 @@ display on the host, corral stops.
 
 A Wayland client cannot read the input or the windows of other clients, but
 niri and the wlroots compositors give every client screen capture and the
-clipboard without focus. A program with the socket has them too. For this
-reason a `.corral.toml` cannot ask for the display.
+clipboard without focus. A program with the socket has them too. It can also
+overload the compositor, and with it the desktop, because corral limits only the
+sandbox. For these reasons a `.corral.toml` cannot ask for the display.
 
 corral drops `DISPLAY` and does not bind the X11 socket.
 
@@ -607,6 +610,8 @@ boundary against hostile code.
   shows. An editor replaces a file when it saves, and `rm -r` with a new
   `git clone` replaces a directory. A path that the host makes after the
   start shows too.
+- The mount table in the sandbox still shows the path, the type and the source
+  of each host mount under a hidden directory, but not its files.
 - `private` and `host` have full outbound access, the LAN included.
 - Under `private`, an address or a bridge that the host gets after the start,
   such as a new Docker network, stays reachable from the sandbox.

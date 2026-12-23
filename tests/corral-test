@@ -3440,6 +3440,30 @@ is    'a directory that cannot be read does not stop list' '0' "$status"
 is    'and the home still shows its size' '1.0M' "$(row unused | awk '{ print $2 }')"
 hasnt 'and list says nothing of it' 'shut' "$LIST_OUT"
 
+# A program in the sandbox can make so many files that du needs hours, and then
+# nobody could list the homes or remove this one. A fake du stands for it.
+mkdir -p "$TMP/homes/endless" "$TMP/slowbin"
+cat > "$TMP/slowbin/du" <<EOF
+#!/bin/sh
+case "\$*" in */endless) exec sleep 60.31707;; esac
+exec $(command -v du) "\$@"
+EOF
+chmod +x "$TMP/slowbin/du"
+(cd "$PROJECT" && PATH="$TMP/slowbin:$PATH" timeout 25 "$CORRAL_BIN" list > "$TMP/slow-list" 2>&1
+ echo "status $?" >> "$TMP/slow-list") &
+listing=$!
+out=$(cd "$PROJECT" && printf 'y\n' | PATH="$TMP/slowbin:$PATH" timeout 25 "$CORRAL_BIN" remove endless 2>&1)
+status=$?
+wait "$listing"
+LIST_OUT=$(cat "$TMP/slow-list")
+is  'list ends when du does not' 'status 0' "$(tail -1 "$TMP/slow-list")"
+is  'and shows that it does not know the size' '?' "$(row endless | awk '{ print $2 }')"
+is  'and the size of the other homes' '1.0M' "$(row unused | awk '{ print $2 }')"
+is  'remove deletes such a home' '0 gone' \
+    "$status $([ -e "$TMP/homes/endless" ] && echo there || echo gone)"
+has 'after a question that says the same' '(unknown size)?' "$out"
+is  'and no du stays behind' '' "$(pgrep -f '^sleep 60\.31707$')"
+
 EMPTYCFG="$TMP/empty-config"
 mkdir -p "$EMPTYCFG/corral" "$TMP/empty-homes"
 printf 'homes = "%s"\ndefault_user = "corral"\nnetwork = "none"\n' \

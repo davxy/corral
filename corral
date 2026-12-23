@@ -88,6 +88,9 @@ VPN_HELPER = "--vpn-helper"
 BWRAP_HELPER = "--bwrap-helper"
 SANDBOX_ENV_PREFIX = "CORRAL_SANDBOX_"
 
+# The seconds that du gets to count one home.
+DU_TIMEOUT = 10
+
 # cryfs stores each file, directory and link in blocks of this size.
 CRYFS_BLOCK = 16 * 1024
 
@@ -1940,9 +1943,13 @@ def run_and_lock(command, carried, homes, username, held):
 def disk_usage(root):
     """du counts a hard link once, and a walk in Python takes seconds on a
     home with a toolchain in it. For a directory that it cannot read, du
-    exits 1 and still gives the total of the rest."""
-    run = subprocess.run(["du", "-s", "-B1", str(root)], stdout=subprocess.PIPE,
-                         stderr=subprocess.DEVNULL, text=True)
+    exits 1 and still gives the total of the rest. None when du needs too long:
+    a sandbox can make more files than du can count in hours."""
+    try:
+        run = subprocess.run(["du", "-s", "-B1", str(root)], stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, text=True, timeout=DU_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        return None
     return int(run.stdout.split()[0])
 
 
@@ -1994,7 +2001,8 @@ def list_homes(rest):
             state, usage = "unlocked" if mounted(home) else "locked", disk_usage(cipher)
         else:
             state, usage = "plain", disk_usage(home)
-        print(f"{name:<{width}}  {format_size(usage):>5}  "
+        size = "?" if usage is None else format_size(usage)
+        print(f"{name:<{width}}  {size:>5}  "
               f"{last_used(homes, name):<16}  {state:<8}  {home}")
 
 
@@ -2016,7 +2024,8 @@ def remove_home(rest):
     if process_with("bwrap", "--bind", str(home)):
         raise SystemExit(f"a sandbox of '{username}' runs; exit it first.")
     usage = disk_usage(cipher if cipher.is_dir() else home)
-    if not ask_confirmation(f"Remove '{home}' ({format_size(usage)})?"):
+    size = "unknown size" if usage is None else format_size(usage)
+    if not ask_confirmation(f"Remove '{home}' ({size})?"):
         raise SystemExit("Aborted.")
     if mounted(home):
         unmount(home)
