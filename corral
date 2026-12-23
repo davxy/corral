@@ -54,8 +54,9 @@ DEFAULT_NETWORK = "private"
 
 # Sockets through which anyone can have a name resolved from the host network:
 # systemd-resolved directly, nscd and avahi. The system bus, the other way to
-# systemd-resolved, is in HIDDEN. Under --vpn, such a lookup would leave
-# outside the tunnel, so only without it do they come back into /run.
+# systemd-resolved, is in HIDDEN. Such a lookup would leave outside the tunnel
+# under --vpn, and carry data out of a sandbox in 'none', so only without
+# these two do they come back into /run.
 RESOLVERS = (
     "/run/systemd/resolve/io.systemd.Resolve",
     "/run/nscd/socket",
@@ -856,6 +857,9 @@ def chosen_background(sources):
 
 
 def build_command(sources, project, args, username):
+    if project.get("network") == "host" and not args.net:
+        raise SystemExit(f"refusing the network 'host' of '{PROJECT_FILE}': it gives the sandbox "
+                         f"the services of the host loopback.\nPass it as '-n host'.")
     network = (args.net or project.get("network") or setting(sources, "network")[1]
                or DEFAULT_NETWORK)
     if network not in NETWORKS:
@@ -876,8 +880,12 @@ def build_command(sources, project, args, username):
     if vpn and not shutil.which("wg"):
         raise SystemExit(f"{vpn_origin} needs 'wg', from the wireguard-tools package.")
 
-    # The VPN config holds the private key of the tunnel.
-    hidden_files, hidden_directories = hidden_paths(sources, RESOLVERS + (str(vpn),) if vpn else ())
+    isolated = vpn or network == "none"
+    extra = RESOLVERS if isolated else ()
+    if vpn:
+        # The VPN config holds the private key of the tunnel.
+        extra += (str(vpn),)
+    hidden_files, hidden_directories = hidden_paths(sources, extra)
     shell = choose_shell(sources, hidden_directories)
     guest_home = Path("/home").resolve() / username
 
@@ -935,7 +943,7 @@ def build_command(sources, project, args, username):
         command += ["--tmpfs", str(directory)]
         layers.append((None, directory))
     if Path("/run") in hidden_directories:
-        links, kept = run_entries(() if vpn else RESOLVERS)
+        links, kept = run_entries(() if isolated else RESOLVERS)
         for link in links:
             command += ["--symlink", os.readlink(link), str(link)]
         for path in kept:

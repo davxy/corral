@@ -1431,19 +1431,27 @@ FSPEC="shared:$TMP/sibling"
 # argument the file holds an empty table.
 project_file() { printf '%s\n' "$@" > "$FPROJECT/.corral.toml"; }
 
-project_file 'network = "host"' 'user = "other"' "mounts = [\"$FSPEC\"]" 'env = ["RUST_LOG=debug"]'
+project_file 'network = "none"' 'user = "other"' "mounts = [\"$FSPEC\"]" 'env = ["RUST_LOG=debug"]'
 is   'a mount from the file applies, relative to the project' 'shared' \
      "$(probe "$FPROJECT" 'cat '"$TMP"'/sibling/file')"
 is   'a variable from the file applies' 'debug' "$(probe "$FPROJECT" 'echo "${RUST_LOG:-unset}"')"
-isnt 'the network mode from the file applies' 'lo' "$(probe "$FPROJECT" "python3 -c '$links'")"
+# The config of the suite has 'none' already, so this one needs another mode.
+HOSTCFG="$TMP/host-config"
+mkdir -p "$HOSTCFG/corral"
+sed 's/^network = .*/network = "host"/' "$XDG_CONFIG_HOME/corral/config.toml" \
+    > "$HOSTCFG/corral/config.toml"
+is   'the network mode from the file applies' 'lo' \
+     "$(XDG_CONFIG_HOME="$HOSTCFG" probe "$FPROJECT" "python3 -c '$links'")"
 is   'the user from the file applies' 'other' "$(probe "$FPROJECT" 'echo "$CORRAL_USER"')"
 corral_err "$FPROJECT" --dry-run
 has   'one line names the file and what it added' \
-      ".corral.toml: -n host -u other -m $FSPEC -e RUST_LOG=debug" "$ERR_OUT"
+      ".corral.toml: -n none -u other -m $FSPEC -e RUST_LOG=debug" "$ERR_OUT"
 hasnt 'that line is not on stdout' '.corral.toml' \
       "$(cd "$FPROJECT" && "$CORRAL_BIN" -p --dry-run 2>/dev/null)"
 
-is   'a network flag beats the file' 'lo' "$(probe "$FPROJECT" "python3 -c '$links'" -n none)"
+host_links=$(python3 -c "$links")
+is   'a network flag beats the file' "$host_links" \
+     "$(probe "$FPROJECT" "python3 -c '$links'" -n host)"
 is   'a user flag beats the file' 'corral' "$(probe "$FPROJECT" 'echo "$CORRAL_USER"' -u corral)"
 is   'a variable flag beats the file' 'trace' \
      "$(probe "$FPROJECT" 'echo "$RUST_LOG"' -e RUST_LOG=trace)"
@@ -1452,7 +1460,7 @@ is   'a mount flag adds to the file' 'shared fixture' \
         -m "$TMP/fixtures")"
 is   'a mount flag on the same target beats the file' 'wrote' \
      "$(probe "$FPROJECT" 'touch '"$TMP"'/sibling/from-flag && echo wrote' -m "$TMP/sibling::rw")"
-corral_err "$FPROJECT" -n none -u corral -e RUST_LOG=trace --dry-run
+corral_err "$FPROJECT" -n host -u corral -e RUST_LOG=trace --dry-run
 has   'the line omits what a flag replaced' ".corral.toml: -m $FSPEC" "$ERR_OUT"
 hasnt 'including the variable' 'RUST_LOG=debug' "$ERR_OUT"
 
@@ -1460,6 +1468,18 @@ is 'a file in a parent directory is not read' 'unset' \
    "$(probe "$FPROJECT/sub" 'echo "${RUST_LOG:-unset}"')"
 is 'the file is not read without -p' 'unset' \
    "$(inside "$FPROJECT" 'echo "${RUST_LOG:-unset}"')"
+
+# The host network has the services on the host loopback, and the abstract
+# sockets, such as the one of an X server, which have no path to hide. The
+# repository would choose it for a caller who may never have read the file.
+project_file 'network = "host"'
+corral_err "$FPROJECT" --dry-run
+isnt 'the host network in the file is refused' '0' "$PSTATUS"
+has  'the refusal names the flag' "'-n host'" "$ERR_OUT"
+is   'the caller can still ask for it' "$host_links" \
+     "$(probe "$FPROJECT" "python3 -c '$links'" -n host)"
+is   'and a flag for another mode makes the file harmless' 'lo' \
+     "$(probe "$FPROJECT" "python3 -c '$links'" -n none)"
 
 # A bare name would let a repository take any host secret, such as a token,
 # and the sandbox can send it out. Only the caller forwards a host value.
@@ -2209,7 +2229,8 @@ fi
 # /run/systemd/io.systemd.Login, and each release puts new sockets in /run.
 # A list of them is never complete, so the sandbox gets an empty /run. It
 # keeps the name resolvers and the target of /etc/resolv.conf, or no name
-# resolves.
+# resolves. In 'none' it keeps no resolver: the host sends the lookup, so a
+# sandbox with no network could send data out in the names.
 LOGIN=/run/systemd/io.systemd.Login
 if [ -S "$LOGIN" ]; then
     is 'the Varlink socket of logind refuses a connection' 'refused' "$(connects "$PROJECT" "$LOGIN")"
@@ -2226,7 +2247,18 @@ for root, _, names in os.walk("/run"):
         if stat.S_ISSOCK(os.lstat(path).st_mode):
             print(path)'
 is 'no socket of the host /run is left but the name resolvers' "$(echo $resolvers)" \
-   "$(echo $(py "$sockets" | sort))"
+   "$(echo $(py "$sockets" -n host | sort))"
+is 'none: no socket of the host /run is left' '' "$(py "$sockets" -n none)"
+resolver=$(echo "$resolvers" | head -n 1)
+if [ -n "$resolver" ]; then
+    is 'a name resolver accepts a connection' 'connected' \
+       "$(connects "$PROJECT" "$resolver" -n host)"
+    is 'none: it refuses one' 'refused' "$(connects "$PROJECT" "$resolver" -n none)"
+    is 'none: and a mount of the socket does not give it back' 'refused' \
+       "$(connects "$PROJECT" "$resolver" -n none -m "$resolver")"
+else
+    skip 'the name resolver assertions' 'this host has no resolver socket'
+fi
 if [ -r /etc/resolv.conf ]; then
     is 'resolv.conf reads as on the host' "$(cat /etc/resolv.conf)" \
        "$(probe "$PROJECT" 'cat /etc/resolv.conf')"
@@ -2237,7 +2269,8 @@ if [ -d /run/systemd ]; then
     isnt 'a flag can still mount a path of the host /run' '' \
          "$(probe "$PROJECT" 'ls -A /run/systemd' -m /run/systemd)"
     project_file 'mounts = ["/run/systemd:/tmp/systemd"]'
-    corral_err "$FPROJECT" --dry-run
+    # In 'none' the refusal can name a resolver socket under it instead.
+    corral_err "$FPROJECT" -n host --dry-run
     isnt 'a project file cannot' '0' "$PSTATUS"
     has  'that refusal names /run' "corral hides '/run'" "$ERR_OUT"
     project_file

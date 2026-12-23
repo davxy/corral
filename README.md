@@ -151,7 +151,7 @@ With `-p`, a `.corral.toml` in the project directory holds the `-n`, `-u`,
 `-m` and `-e` values that the project always needs:
 
 ```toml
-network = "host"
+network = "none"
 user = "myproject"
 mounts = ["../core", "/data/fixtures:/data:ro"]
 env = ["RUST_LOG=debug"]
@@ -166,11 +166,14 @@ expands nothing, `--force` does not apply to it, and corral does not look for
 it in parent directories. An `env` entry needs a value: only `-e NAME` and the
 config forward a host variable. A `user` other than `default_user` must be in
 `project_users` of the config, because a user brings its home and the output
-of its commands. Every start prints what it added:
+of its commands. corral refuses `network = "host"` unless you pass `-n`,
+because the host network has the services on the host loopback and the
+abstract sockets, such as the one of an X server. Every start prints what it
+added:
 
 ```
 $ corral -p
-.corral.toml: -n host -u myproject -m ../core -m /data/fixtures:/data:ro -e RUST_LOG=debug
+.corral.toml: -n none -u myproject -m ../core -m /data/fixtures:/data:ro -e RUST_LOG=debug
 ```
 
 Read this line for a repository that you did not write. A project file cannot
@@ -277,18 +280,16 @@ Hidden:
   `-p`.
 - `$XDG_RUNTIME_DIR`, which holds the sockets of the ssh and gpg agents.
 - `/run`, where the system daemons keep their sockets. The sandbox gets an
-  empty one with the sockets of the name resolvers, the targets of the links
-  in `/etc`, such as `/etc/resolv.conf`, and the links at its top. The system
-  D-Bus and the Varlink sockets of systemd go with it. polkit takes a process
-  in the sandbox for your active session, so logind would power off, reboot
-  or suspend the host for it, and UDisks2 would mount a disk. `systemctl`,
+  empty one with the targets of the links in `/etc`, such as
+  `/etc/resolv.conf`, and the links at its top. It also gets the sockets of
+  the name resolvers, but not with `none` or `--vpn`. The system D-Bus and
+  the Varlink sockets of systemd go with it. polkit takes a process in the
+  sandbox for your active session, so logind would power off, reboot or
+  suspend the host for it, and UDisks2 would mount a disk. `systemctl`,
   `timedatectl` and `udisksctl` do not work inside.
 - The sockets of Docker, containerd, podman, libvirt and pcscd, and the
   files under the `hide` key. corral covers them with `/dev/null`, also where
   a mount shows them again. Access to the Docker socket is root on the host.
-  The cover is on the file that is there at the start. If the host replaces
-  a file under `hide` while the sandbox runs, as an editor does when it
-  saves, the new file shows. A directory under `hide` stays hidden.
 - `/var/snap/lxd/common/lxd` and `/var/lib/incus`. LXD and Incus keep their
   sockets there, and a daemon that starts or restarts makes a new socket.
 - Each of these, and the host `/tmp`, `/var/tmp` and `$XDG_RUNTIME_DIR`,
@@ -544,6 +545,11 @@ boundary against hostile code.
 - With `-p`, a program in the sandbox can write files that the host runs or
   reads later, such as `.git/hooks`, `.envrc`, a `Makefile`, or a
   `.corral.toml` for the next start.
+- corral hides a path under `hide` as it is at the start. If the host
+  replaces the file or the directory while the sandbox runs, the new one
+  shows. An editor replaces a file when it saves, and `rm -r` with a new
+  `git clone` replaces a directory. A path that the host makes after the
+  start shows too.
 - `private` and `host` have full outbound access, the LAN included.
 - Under `private`, an address or a bridge that the host gets after the start,
   such as a new Docker network, stays reachable from the sandbox.
@@ -552,10 +558,9 @@ boundary against hostile code.
 - Anything in a sandbox can use the credentials in its home. After
   `gh auth login`, an agent can push and read private repositories.
 - An encrypted home is in clear on the host while a sandbox of the user runs.
-- `none` still resolves names through the unix socket of the host resolver.
-- Under `--vpn`, a host daemon that the sandbox reaches through a unix
-  socket outside `/run` can still send traffic by the host network. Add its
-  socket under `hide`.
+- With `none` or `--vpn`, a host daemon that the sandbox reaches through a
+  unix socket outside `/run` can still send traffic by the host network. Add
+  its socket under `hide`.
 - The hostname `corral` does not resolve when `nsswitch.conf` puts `resolve`
   before `files`. Some tools warn.
 
