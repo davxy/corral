@@ -43,7 +43,8 @@ CONFIG_PATH = XDG_CONFIG_HOME / "corral" / "config.toml"
 # the user, and 'list' finds every home with the 'homes' of the config.
 # 'key_command' gets the user as '$1'.
 USERS_DIR = XDG_CONFIG_HOME / "corral" / "users"
-USER_KEYS = ("network", "vpn", "shell", "mounts", "env", "hide", "wayland", "background")
+USER_KEYS = ("network", "vpn", "shell", "mounts", "env", "hide", "wayland", "background",
+             "memory_limit", "process_limit")
 
 # The flags a project ships with, read from the project directory only. A file
 # found by walking upward is one the caller may never have read.
@@ -109,6 +110,12 @@ VARIABLE_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 COLOR_RE = re.compile(r"#[0-9A-Fa-f]{6}")
 SET_BACKGROUND = "\033]11;{}\033\\"
 RESET_BACKGROUND = "\033]111\033\\"
+
+# A program that fills the memory makes the kernel end other programs of the
+# host. A large parallel build needs thousands of threads.
+DEFAULT_MEMORY_LIMIT = "80%"
+DEFAULT_PROCESS_LIMIT = 16384
+MEMORY_LIMIT_RE = re.compile(r"none|(?:[1-9][0-9]?|100)%|[1-9][0-9]*[KMGT]")
 
 # Session sockets live here. A read-only bind does not stop connect(), so
 # leaving the host's runtime directory in place would hand the sandbox the
@@ -1051,6 +1058,83 @@ def chosen_background(sources):
     return color
 
 
+def launch_env():
+    """The environment of the programs that start the sandbox. systemd-run finds
+    the systemd session of the user in the runtime directory."""
+    return {**host_env(), "XDG_RUNTIME_DIR": str(RUNTIME_DIR),
+            "PATH": os.environ.get("PATH", os.defpath)}
+
+
+def scope_command(memory, processes):
+    """The systemd-run command that sets these limits, or None and the reason."""
+    if not shutil.which("systemd-run"):
+        return None, "systemd-run is not on PATH"
+    # systemd writes the description to the journal, by default with every
+    # argument. Without Delegate, it ends the whole sandbox when the kernel ends
+    # one program at the memory limit.
+    command = ["systemd-run", "--user", "--scope", "--quiet", "--collect",
+               "--description=corral", "--property=Delegate=memory pids"]
+    if memory != "none":
+        command += [f"--property=MemoryMax={memory}", "--property=MemorySwapMax=0"]
+    if processes != "none":
+        command += [f"--property=TasksMax={processes}"]
+    files = " ".join(["memory.max"] * (memory != "none") + ["pids.max"] * (processes != "none"))
+    test = f'cd "/sys/fs/cgroup$(cut -d: -f3- /proc/self/cgroup)" && cat {files}'
+    # systemd knows the option since version 254. Before that it expands nothing.
+    for options in (["--expand-environment=no"], []):
+        works, error = probe([*command, *options, "--", "sh", "-c", test], launch_env())
+        if works:
+            return [*command, *options, "--"], ""
+    return None, error
+
+
+def limit_command(sources):
+    """The command that starts the sandbox with its limits, or an empty one.
+
+    In a container there is often no systemd session of the user. The sandbox
+    starts there without the default limits, but not without one of the config.
+    """
+    memory_label, memory = setting(sources, "memory_limit")
+    process_label, processes = setting(sources, "process_limit")
+    if memory_label and not (isinstance(memory, str) and MEMORY_LIMIT_RE.fullmatch(memory)):
+        raise SystemExit(f"invalid 'memory_limit' in '{memory_label}': expected a size such as "
+                         f"'20G', a part of the memory such as '80%', or 'none'")
+    if process_label and processes != "none" and not (type(processes) is int and processes > 0):
+        raise SystemExit(f"invalid 'process_limit' in '{process_label}': expected a number "
+                         f"above 0, or 'none'")
+    memory, processes = memory or DEFAULT_MEMORY_LIMIT, processes or DEFAULT_PROCESS_LIMIT
+    if memory == processes == "none":
+        return []
+    command, error = scope_command(memory, processes)
+    for key, label, value in (("memory_limit", memory_label, memory),
+                              ("process_limit", process_label, processes)):
+        if command is None and label and value != "none":
+            raise SystemExit(f"cannot set the '{key}' of '{label}': {error}")
+    return command or []
+
+
+def scope_holder(pipe):
+    """The start of a command that leaves one more process in the scope, which
+    ends when this process closes PIPE or dies. systemd removes an empty scope at
+    once, and the reason for the end of the sandbox with it."""
+    return ["sh", "-c", 'cat "$0" >/dev/null 2>&1 & exec "$@"', f"/proc/{os.getpid()}/fd/{pipe}"]
+
+
+def report_limits(process):
+    """Tell which limits the sandbox reached. PROCESS has ended, but nobody has
+    waited for it, so /proc still has its cgroup."""
+    group = Path(f"/proc/{process}/cgroup").read_text().partition("::")[2].split("\n")[0]
+    end = "\r\n" if sys.stderr.isatty() else "\n"
+    for name, event, key, effect in (
+            ("memory.events", "oom", "memory_limit", "the kernel ended a program in it"),
+            ("pids.events", "max", "process_limit", "a program could not start another one")):
+        with contextlib.suppress(OSError):
+            events = Path(f"/sys/fs/cgroup{group}", name).read_text().split()
+            if events[events.index(event) + 1] != "0":
+                print(f"corral: the sandbox reached its '{key}', and {effect}.", end=end,
+                      file=sys.stderr, flush=True)
+
+
 def build_command(sources, project, args, username):
     network = choose_network(sources, project, args)
     vpn, vpn_origin = chosen_vpn(sources, args)
@@ -1499,9 +1583,15 @@ def run_and_wait(command, carried, terminal=None):
     end_on_sigterm()
     # bwrap is pid 1 of the sandbox, and /proc/1/environ shows what it got from
     # execve, whatever --clearenv does after. PATH lets each step find the next.
-    launch = {**host_env(), "PATH": os.environ.get("PATH", os.defpath), **carried}
+    launch = {**launch_env(), **carried}
+    limited = command[0] == "systemd-run"
+    start = command.index("--") + 1 if limited else 0
+    uses_pasta = command[start] == "pasta"
+    if limited:
+        scope_pipe = os.pipe()
+        command = command[:start] + scope_holder(scope_pipe[0]) + command[start:]
     with subprocess.Popen(command, env=launch, preexec_fn=before_exec) as child:
-        reaper = kill_with_corral(child.pid) if command[0] == "pasta" else None
+        reaper = kill_with_corral(child.pid) if uses_pasta else None
         try:
             signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})
             while terminal is not None:
@@ -1511,6 +1601,9 @@ def run_and_wait(command, carried, terminal=None):
                 os.waitid(os.P_PID, changed.si_pid, os.WSTOPPED)
                 os.kill(os.getpid(), signal.SIGSTOP)
                 os.killpg(child.pid, signal.SIGCONT)
+            os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)
+            if limited:
+                report_limits(child.pid)
             status = child.wait()
         except BaseException:
             kill_children(child.pid)
@@ -1519,6 +1612,9 @@ def run_and_wait(command, carried, terminal=None):
         finally:
             if reaper:
                 os.waitpid(reaper, 0)
+            if limited:
+                for descriptor in scope_pipe:
+                    os.close(descriptor)
     return 128 - status if status < 0 else status
 
 
@@ -2018,10 +2114,10 @@ def tool_version(tool):
     return output.partition("\n")[0]
 
 
-def probe(command):
+def probe(command, environment=None):
     """Whether the command ran, and otherwise the last line it wrote to
     stderr, which is where bwrap and pasta say what went wrong."""
-    run = subprocess.run(command, capture_output=True, text=True)
+    run = subprocess.run(command, capture_output=True, text=True, env=environment)
     if run.returncode == 0:
         return True, ""
     lines = run.stderr.strip().splitlines()
@@ -2076,6 +2172,11 @@ def check_host(rest):
                                     "package"))
     else:
         rows.append(("cryfs", OK, tool_version("cryfs")))
+    command, error = scope_command(DEFAULT_MEMORY_LIMIT, DEFAULT_PROCESS_LIMIT)
+    if command:
+        rows.append(("limits", OK, "systemd can limit the memory and the processes"))
+    else:
+        rows.append(("limits", WARN, f"a sandbox starts without limits: {error}"))
 
     width = max(len(subject) for subject, _, _ in rows)
     for subject, state, detail in rows:
@@ -2447,7 +2548,9 @@ def main():
     users = user_sources(config, username)
     sources = [(CONFIG_PATH, settings)] + [(label, expand_table(table, label))
                                            for label, table in users]
+    limits = limit_command(sources)
     command, carried = build_command(sources, project, args, username)
+    command = limits + command
     background = chosen_background(sources)
     homes = Path(settings["homes"]).expanduser()
     held = prepare_home(homes, username, settings, args.dry_run)

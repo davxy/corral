@@ -62,10 +62,18 @@ hide = [
 # turns it off for one start. Without a display on the host, the start stops.
 wayland = false
 
+# The most memory that a sandbox can use, with its /tmp included: a size with K,
+# M, G or T, a part of the memory such as "80%", or "none". A sandbox gets no
+# swap while it has a limit.
+memory_limit = "80%"
+
+# The most processes and threads that a sandbox can have, or "none".
+process_limit = 16384
+
 # Settings of one sandbox user, after the keys above. The file
 # ~/.config/corral/users/NAME.toml holds the same keys and applies after this
-# section. A user can set network, vpn, shell, mounts, env, hide, wayland and
-# background.
+# section. A user can set network, vpn, shell, mounts, env, hide, wayland,
+# background, memory_limit and process_limit.
 [users.torrent]
 network = "private"
 # The wg-quick config of a WireGuard tunnel for all the traffic, the same as

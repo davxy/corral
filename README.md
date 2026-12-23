@@ -69,6 +69,7 @@ user.max_user_namespaces                      ok    2147483647
 pasta                                         ok    pasta 2026_07_28.f8df3f1
 wg                                            ok    wireguard-tools v1.0.20260223 - https://git.zx2c4.com/wireguard-tools/
 cryfs                                         ok    CryFS Version 1.0.3
+limits                                        ok    systemd can limit the memory and the processes
 ```
 
 `user namespace` is the result that matters. When it fails, the sysctl lines
@@ -95,6 +96,8 @@ The config is `~/.config/corral/config.toml`, or the same path under
 | `vpn` | the same as `--vpn`, see [VPN](#vpn) |
 | `wayland` | `true` does the same as `-w`, see [GUI programs](#gui-programs) |
 | `background` | terminal background while the sandbox runs, as `#rrggbb`, see [Environment variables](#environment-variables) |
+| `memory_limit` | most memory of a sandbox, default `80%`, see [Memory and processes](#memory-and-processes) |
+| `process_limit` | most processes and threads of a sandbox, default `16384` |
 | `users` | settings of one sandbox user, see [Settings per user](#settings-per-user) |
 
 A value can contain `$(command)`, `$NAME` and `${NAME}`, so the file can name
@@ -122,8 +125,9 @@ $ corral
 
 A section `[users.NAME]` of the config, and a file
 `~/.config/corral/users/NAME.toml`, apply only when the sandbox user is NAME.
-They can set `network`, `vpn`, `shell`, `mounts`, `env`, `hide`, `wayland`
-and `background`. For example, a user that downloads through a VPN:
+They can set `network`, `vpn`, `shell`, `mounts`, `env`, `hide`, `wayland`,
+`background`, `memory_limit` and `process_limit`. For example, a user that
+downloads through a VPN:
 
 ```toml
 [users.torrent]
@@ -132,11 +136,11 @@ vpn = "~/.config/wireguard/torrent.conf"
 mounts = ["~/Downloads/torrent:~/Downloads:rw"]
 ```
 
-The order is the config, the section, then the file. `network`, `vpn`,
-`shell`, `wayland` and `background` replace the earlier value. `mounts`, `env` and `hide`
-add up, and a later entry for the same target or name wins. The values expand as in the
-config, but only the values of the user that starts. `list`, `remove`,
-`encrypt` and `check` do not read them. Each source prints its own line:
+The order is the config, the section, then the file. `mounts`, `env` and `hide`
+add up, and a later entry for the same target or name wins. The other keys
+replace the earlier value. The values expand as in the config, but only the
+values of the user that starts. `list`, `remove`, `encrypt` and `check` do not
+read them. Each source prints its own line:
 
 ```
 $ corral -u torrent
@@ -566,6 +570,28 @@ seccomp filter also refuses the `TIOCSTI` and `TIOCLINUX` ioctls.
   removes the queries to the terminal from the output.
 - After a `kill -9` of corral, your terminal stays in raw mode. Type `reset`.
 
+## Memory and processes
+
+A sandbox gets at most 80% of the memory, with its `/tmp` and the other
+scratch directories included, and no swap. It gets at most 16384 processes and
+threads. Without these limits, one program in it can stop the whole host.
+
+```toml
+memory_limit = "16G"    # K, M, G or T, a part such as "50%", or "none"
+process_limit = 4096    # or "none"
+```
+
+At the memory limit, the kernel ends the largest program in the sandbox, with
+status 137, and the others go on. At the process limit, a program cannot start
+another one. corral tells the reason when the sandbox exits. Files in `/tmp`
+stay in memory after their program ends, so a full `/tmp` can end the whole
+sandbox.
+
+systemd applies the limits, so they need a systemd session of the user, which
+a container often does not have. There a sandbox starts without the default
+limits, and `corral check` says so. A limit from the config stops the start
+where corral cannot apply it.
+
 ## Limits
 
 corral limits the filesystem and the host loopback. It is not a security
@@ -589,6 +615,10 @@ boundary against hostile code.
 - Anything in a sandbox can use the credentials in its home. After
   `gh auth login`, an agent can push and read private repositories.
 - An encrypted home is in clear on the host while a sandbox of the user runs.
+- A sandbox can fill the disk through its home or a writable mount. Only a
+  quota of the filesystem prevents it.
+- The [memory limit](#memory-and-processes) is for each sandbox. Two large ones
+  together can fill the memory.
 - With `none` or `--vpn`, a host daemon that the sandbox reaches through a
   unix socket outside `/run` can still send traffic by the host network. Add
   its socket under `hide`.

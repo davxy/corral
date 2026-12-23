@@ -1345,7 +1345,13 @@ isnt 'an unknown network mode is refused' '0' "$PSTATUS"
 # and bwrap would mount what the link names. The window is long when a
 # passphrase prompt stands in it. A fake sh, the first step after the checks,
 # makes the change here. A fake bwrap makes it after corral opened the sources.
+# The config has no limits, because corral tries the limits with an sh before
+# the checks.
 RACE="$TMP/race"
+RACECFG="$TMP/race-config"
+mkdir -p "$RACECFG/corral"
+{ cat "$XDG_CONFIG_HOME/corral/config.toml"; printf 'memory_limit = "none"\nprocess_limit = "none"\n'; } \
+    > "$RACECFG/corral/config.toml"
 mkdir -p "$HOMETMP/race-target"
 echo hidden > "$HOMETMP/race-target/file"
 # swapper PROGRAM FIRST - a PROGRAM first on PATH that replaces $RACE/path with
@@ -1374,7 +1380,7 @@ for source in project mount overlay; do
         continue
     fi
     swapper sh -c
-    PATH="$RACE/bin:$PATH" corral_err "$dir" "${flags[@]}" cat "$read"
+    XDG_CONFIG_HOME="$RACECFG" PATH="$RACE/bin:$PATH" corral_err "$dir" "${flags[@]}" cat "$read"
     isnt  "$source: a link put in its place after the check stops the start" '0' "$PSTATUS"
     has   "$source: and the refusal says why" 'changed after the check' "$ERR_OUT"
     hasnt "$source: the hidden directory never shows" 'hidden' "$ERR_OUT"
@@ -1606,6 +1612,173 @@ SHELL=/bin/bash corral_err "$PROJECT" --dry-run
 is  'no command starts the login shell' '/bin/bash -l' "${ERR_OUT##*-- }"
 corral_err "$PROJECT" --dry-run true
 is  'a command replaces the login shell' 'bash -lc true' "${ERR_OUT##*-- }"
+
+
+section 'limits'
+
+# A program in the sandbox can fill the memory, also through /tmp, and then the
+# kernel ends other programs of the host. It can also start processes until
+# nothing else can start. So systemd puts the sandbox in a scope with limits.
+# limited_run KEYS [corral args...] - run corral -p with KEYS, one per line, in
+# the config. Leaves the output in ERR_OUT and the status in PSTATUS.
+LCFG="$TMP/limits-config"
+mkdir -p "$LCFG/corral/users"
+limited_run() {
+    printf 'homes = "%s"\nnetwork = "none"\nproject_users = ["other"]\n%s\n' "$TMP/homes" "$1" \
+        > "$LCFG/corral/config.toml"
+    shift
+    XDG_CONFIG_HOME="$LCFG" corral_err "$PROJECT" "$@"
+}
+LIMITS='cd "/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)" && echo $(cat memory.max memory.swap.max pids.max)'
+# A value goes to systemd-run as it is, so corral refuses what it cannot be.
+for value in '""' '"80"' '"0%"' '"101%"' '"-1G"' '"1G MemoryMax=2G"' 'true' '1000' '["1G"]'; do
+    limited_run "memory_limit = $value" --dry-run
+    isnt "memory_limit = $value is refused" '0' "$PSTATUS"
+    has  'and the message names the key' "invalid 'memory_limit'" "$ERR_OUT"
+done
+for value in '0' '-5' 'true' '"many"' '"100"' '1.5'; do
+    limited_run "process_limit = $value" --dry-run
+    isnt "process_limit = $value is refused" '0' "$PSTATUS"
+    has  'and the message names the key' "invalid 'process_limit'" "$ERR_OUT"
+done
+limited_run $'memory_limit = "none"\nprocess_limit = "none"' --dry-run
+is    'without limits there is no scope' '0' "$PSTATUS"
+hasnt 'so systemd-run is not in the command' 'systemd-run' "$ERR_OUT"
+# A repository must not be able to take the limits away.
+mkdir -p "$TMP/limits-project"
+printf 'memory_limit = "none"\n' > "$TMP/limits-project/.corral.toml"
+corral_err "$TMP/limits-project" --dry-run
+isnt 'a project file cannot set a limit' '0' "$PSTATUS"
+has  'and the message names the key' "'memory_limit'" "$ERR_OUT"
+
+# In a container there is often no systemd session of the user. The defaults
+# must not stop a start there, but a limit that the user wrote has to hold.
+NOBUS=(env -u DBUS_SESSION_BUS_ADDRESS "XDG_RUNTIME_DIR=$TMP/no-runtime")
+no_session() { (cd "$PROJECT" && XDG_CONFIG_HOME="$LCFG" "${NOBUS[@]}" "$CORRAL_BIN" "$@" 2>&1); }
+limited_run '' --dry-run
+is 'without a systemd session the sandbox starts' 'started' "$(no_session echo started)"
+has 'and check says that it has no limits' 'without limits' "$(no_session check | grep '^limits ')"
+for key in 'memory_limit = "1G"' 'process_limit = 100'; do
+    limited_run "$key" --dry-run
+    out=$(no_session echo started); status=$?
+    isnt "$key stops the start there" '0' "$status"
+    has  'and the message names the config' "$LCFG/corral/config.toml" "$out"
+done
+limited_run 'memory_limit = "none"' --dry-run
+is 'a limit that the config removes does not stop it' 'started' "$(no_session echo started)"
+
+if systemd-run --user --scope --quiet --collect sh -c "$LIMITS" >/dev/null 2>&1; then
+    has 'check reports the limits' 'ok' "$(cd "$PROJECT" && "$CORRAL_BIN" check | grep '^limits ')"
+    for mode in $modes; do
+        # The kernel rounds the limit to a page.
+        read -r memory swap processes <<< "$(probe "$PROJECT" "$LIMITS" -n "$mode")"
+        is "$mode: the sandbox gets 80% of the memory" '80' \
+           "$(awk -v limit="$memory" '/^MemTotal:/ { printf "%.0f", limit / ($2 * 1024) * 100 }' /proc/meminfo)"
+        is "$mode: with no swap, and 16384 processes" '0 16384' "$swap $processes"
+    done
+    limited_run $'memory_limit = "64M"\nprocess_limit = 40' sh -c "$LIMITS"
+    is 'the config sets both limits' '67108864 0 40' "$ERR_OUT"
+    printf 'memory_limit = "128M"\n' > "$LCFG/corral/users/other.toml"
+    limited_run $'memory_limit = "64M"\nprocess_limit = 40' -u other sh -c "$LIMITS"
+    is 'a sandbox user can have limits of its own' '134217728 0 40' "$ERR_OUT"
+    limited_run $'memory_limit = "none"\nprocess_limit = 40' sh -c "$LIMITS"
+    is 'one limit alone works' 'max max 40' "$ERR_OUT"
+
+    # Only the program that takes too much ends, so an agent survives a build
+    # that is too large. By default, systemd then stops the others a moment
+    # later. Nobody sees why the program ended, so corral tells it.
+    EAT='python3 -c "bytearray(300000000)"; echo "status $?"; sleep 1; echo alive'
+    limited_run 'memory_limit = "64M"' sh -c "$EAT"
+    has 'a program over the memory limit ends' 'status 137' "$ERR_OUT"
+    has 'the rest of the sandbox goes on' 'alive' "$ERR_OUT"
+    is  'and corral gives its status' '0' "$PSTATUS"
+    has 'corral tells the reason' "'memory_limit'" "$ERR_OUT"
+    limited_run 'memory_limit = "64M"' python3 -c 'bytearray(300000000)'
+    is  'corral outlives a sandbox that is one such program' '137' "$PSTATUS"
+    has 'and tells the reason too' "'memory_limit'" "$ERR_OUT"
+    # systemd removes the scope when its last process ends, and the reason with
+    # it. In 'private' this was before corral read it in 4 of 10 runs.
+    limited_run 'memory_limit = "64M"' --dry-run
+    for mode in $modes; do
+        pids=()
+        for run in 1 2 3 4 5 6 7 8; do
+            (cd "$PROJECT" && XDG_CONFIG_HOME="$LCFG" "$CORRAL_BIN" -n "$mode" \
+                python3 -c 'bytearray(300000000)' > "$TMP/reason-$run" 2>&1) &
+            pids+=($!)
+        done
+        wait "${pids[@]}"
+        is "$mode: it tells the reason each time" '8' "$(cat "$TMP"/reason-? | grep -c "'memory_limit'")"
+    done
+    limited_run 'memory_limit = "64M"' sh -c 'head -c 300000000 /dev/zero > /tmp/big; echo end'
+    has '/tmp counts too' "'memory_limit'" "$ERR_OUT"
+    limited_run 'process_limit = 40' python3 -c '
+import subprocess
+running = []
+try:
+    for _ in range(60): running.append(subprocess.Popen(["sleep", "5"]))
+except BlockingIOError:
+    print("refused", 20 < len(running) < 40)
+for process in running: process.kill()'
+    has 'a process over the process limit does not start' 'refused True' "$ERR_OUT"
+    has 'and corral tells the reason' "'process_limit'" "$ERR_OUT"
+    # A program in raw mode is the hard case: it ends without a restore.
+    limited_run 'memory_limit = "64M"' --dry-run
+    out=$(cd "$PROJECT" && XDG_CONFIG_HOME="$LCFG" CORRAL_BIN="$CORRAL_BIN" script -qec '
+        before=$(stty -g)
+        "$CORRAL_BIN" sh -c "stty raw -echo; exec python3 -c \"bytearray(300000000)\""
+        echo "status $?"; [ "$(stty -g)" = "$before" ] && echo same' /dev/null </dev/null | tr -d '\r')
+    has 'on a terminal, corral tells the reason' "'memory_limit'" "$out"
+    has 'and restores the settings' $'status 137\nsame' "$out"
+
+    limited_run 'memory_limit = "64M"' echo fine
+    is 'a sandbox within its limits gets no message' 'fine' "$ERR_OUT"
+
+    limited_run 'memory_limit = "64M"' sh -c "$LIMITS; echo max > memory.max; cat memory.max"
+    has   'the sandbox cannot raise its limit' '67108864 0 16384' "$ERR_OUT"
+    hasnt 'so it stays' $'\nmax' "$ERR_OUT"
+
+    # The runtime directory leads to the systemd session, and cron or 'su' can
+    # start corral without its variable.
+    if [ -d "/run/user/$(id -u)" ]; then
+        limited_run 'process_limit = 40' --dry-run
+        is 'without XDG_RUNTIME_DIR the limits hold too' '40' \
+           "$(cd "$PROJECT" && XDG_CONFIG_HOME="$LCFG" env -u XDG_RUNTIME_DIR \
+              -u DBUS_SESSION_BUS_ADDRESS "$CORRAL_BIN" sh -c "$LIMITS" 2>&1 | cut -d' ' -f3)"
+    else
+        skip 'without XDG_RUNTIME_DIR the limits hold too' 'no /run/user of the user'
+    fi
+
+    # systemd-run can expand variables in the command, and systemd writes the
+    # description of a scope to the journal, by default the whole command line.
+    limited_run '' printf '%s|' '$$' '${HOME}' '$HOME' '%n'
+    is 'the arguments of the command arrive as they are' '$$|${HOME}|$HOME|%n|' "$ERR_OUT"
+    limited_run '' --dry-run
+    (cd "$PROJECT" && XDG_CONFIG_HOME="$LCFG" exec "$CORRAL_BIN" -p \
+        sh -c "sed 's|.*/||' /proc/self/cgroup > scope; sleep 60; : token-in-argv") &
+    BGPID=$!
+    for _ in $(seq 40); do [ -s "$PROJECT/scope" ] && break; sleep 0.1; done
+    scope=$(cat "$PROJECT/scope")
+    is 'the scope does not show the command' 'Description=corral' \
+       "$(systemctl --user show -p Description "$scope")"
+    kill -KILL "$BGPID"
+    wait "$BGPID" 2>/dev/null
+    for _ in $(seq 40); do systemctl --user --quiet is-active "$scope" || break; sleep 0.1; done
+    is 'and it ends with corral' 'inactive' "$(systemctl --user is-active "$scope")"
+    rm -f "$PROJECT/scope"
+
+    # Before version 254, systemd-run expands nothing and has no option for it.
+    mkdir -p "$TMP/old-systemd"
+    cat > "$TMP/old-systemd/systemd-run" <<EOF
+#!/bin/sh
+case "\$*" in *--expand-environment*) echo 'unrecognized option' >&2; exit 1;; esac
+exec $(command -v systemd-run) "\$@"
+EOF
+    chmod +x "$TMP/old-systemd/systemd-run"
+    PATH="$TMP/old-systemd:$PATH" limited_run 'process_limit = 40' sh -c "$LIMITS | cut -d' ' -f3"
+    is 'an older systemd works too' '40' "$ERR_OUT"
+else
+    skip 'every assertion on the limits' 'no systemd session of the user, or no cgroup v2'
+fi
 
 
 section 'networking'
@@ -2187,7 +2360,7 @@ keys = set(config).union(*config.get("users", {}).values())
 print(" ".join(sorted(keys)))' "$1" 2>&1
 }
 is 'the example config names every key' \
-   'background default_user env hide homes key_command mounts network project_users shell users vpn wayland' \
+   'background default_user env hide homes key_command memory_limit mounts network process_limit project_users shell users vpn wayland' \
    "$(toml_keys "$(dirname "$CORRAL_BIN")/config.example.toml")"
 
 # The script holds the version. setup.py reads it from there with the pattern
@@ -3320,18 +3493,18 @@ is   'and remove works when it has ended' '0' "$status"
 # Go makes the directories of its module cache read-only, and a sandbox can
 # close a directory or its whole home. Each stopped 'remove' halfway. The
 # directory behind a link is not part of the home.
-mkdir -p "$TMP/homes/shut/cache/pkg" "$TMP/homes/shut/closed/in" "$TMP/outside"
-echo data | tee "$TMP/homes/shut/cache/pkg/file" "$TMP/homes/shut/closed/in/file" > "$TMP/outside/file"
-ln -s "$TMP/outside" "$TMP/homes/shut/link"
-chmod 555 "$TMP/homes/shut/cache/pkg" "$TMP/outside"
+mkdir -p "$TMP/homes/shut/cache/pkg" "$TMP/homes/shut/closed/in" "$TMP/behind-link"
+echo data | tee "$TMP/homes/shut/cache/pkg/file" "$TMP/homes/shut/closed/in/file" > "$TMP/behind-link/file"
+ln -s "$TMP/behind-link" "$TMP/homes/shut/link"
+chmod 555 "$TMP/homes/shut/cache/pkg" "$TMP/behind-link"
 chmod 000 "$TMP/homes/shut/closed" "$TMP/homes/shut"
 out=$(printf 'y\n' | (cd "$PROJECT" && "$CORRAL_BIN" remove shut 2>&1)); status=$?
 is    'remove deletes a home with read-only and closed directories' '0 gone' \
       "$status $([ -e "$TMP/homes/shut" ] && echo there || echo gone)"
 hasnt 'without a traceback' 'Traceback' "$out"
 is    'and leaves the directory behind a link as it is' '555 data' \
-      "$(stat -c %a "$TMP/outside") $(cat "$TMP/outside/file")"
-chmod -R u+rwx "$TMP/homes" "$TMP/outside"
+      "$(stat -c %a "$TMP/behind-link") $(cat "$TMP/behind-link/file")"
+chmod -R u+rwx "$TMP/homes" "$TMP/behind-link"
 
 # 'remove' and 'encrypt' look for a sandbox in the process list. Every user of
 # the host can put a process there with any arguments, and one such process
@@ -3492,6 +3665,18 @@ if command -v cryfs >/dev/null && command -v fusermount >/dev/null && [ -c /dev/
        "$([ "$(find "$CIPHER" -type f | wc -l)" -gt "$blocks" ] && echo more || echo same)"
     is 'and not in clear' '' "$(grep -rl written "$CIPHER")"
     is 'and is there at the next start' 'written' "$(enc 'cat ~/new')"
+
+    # The limits hold for the sandbox and not for corral, which locks the home.
+    if systemd-run --user --scope --quiet --collect true 2>/dev/null; then
+        enc_config limited-config "key_command = \"cat $TMP/keys/\$1\"
+memory_limit = \"64M\""
+        XDG_CONFIG_HOME="$TMP/limited-config" corral_err "$PROJECT" -u locked \
+            python3 -c 'bytearray(300000000)'
+        is 'a sandbox over its memory limit ends' '137' "$PSTATUS"
+        is 'and corral locks the home' 'locked' "$(state)"
+    else
+        skip 'corral locks the home of a sandbox over its limit' 'no systemd session of the user'
+    fi
 
     # Two sandboxes of the user share the mount, and the last exit locks it.
     # The first sits in the project, with nothing of the home open: the mount
