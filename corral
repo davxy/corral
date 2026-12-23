@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 
 import argparse
+import contextlib
 import ctypes
 import errno
 import filecmp
@@ -1266,13 +1267,23 @@ def die_with_parent():
     ctypes.CDLL(None, use_errno=True).prctl(PR_SET_PDEATHSIG, signal.SIGKILL)
 
 
+def kill_children(parent):
+    """Kill the children of PARENT, for the case that PARENT is pasta.
+
+    Where AppArmor confines pasta, as on Ubuntu, bwrap does not die with it: the
+    profile does not let pasta send the signal that bwrap sets for the death of
+    its parent. An unconfined process can.
+    """
+    for children in Path(f"/proc/{parent}/task").glob("*/children"):
+        for child in children.read_text().split():
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(int(child), signal.SIGKILL)
+
+
 def kill_with_corral(child):
     """Fork a process that kills CHILD and its children if corral ends first, and
-    return its pid.
-
-    Where AppArmor confines pasta, as on Ubuntu, the kernel clears the signal of
-    die_with_parent at the exec into the profile. bwrap sets its own signal, but
-    the profile does not let pasta send it. An unconfined process can.
+    return its pid. The exec into the AppArmor profile of pasta clears the signal
+    of die_with_parent.
     """
     corral = os.pidfd_open(os.getpid())
     sandbox = os.pidfd_open(child)
@@ -1281,9 +1292,7 @@ def kill_with_corral(child):
         try:
             ready, _, _ = select.select([corral, sandbox], [], [])
             if sandbox not in ready:
-                for children in Path(f"/proc/{child}/task").glob("*/children"):
-                    for grandchild in children.read_text().split():
-                        os.kill(int(grandchild), signal.SIGKILL)
+                kill_children(child)
                 signal.pidfd_send_signal(sandbox, signal.SIGKILL)
         finally:
             os._exit(0)
@@ -1299,21 +1308,36 @@ def run_sandbox(command, carried):
     handles it; corral only waits. A Python handler rather than SIG_IGN,
     because an ignored signal survives exec and the command would start deaf
     to Ctrl-C. The child takes SIGKILL when corral dies. SIGTERM raises
-    SystemExit, so that the work after the exit still runs, and the child is
-    killed first. corral waits for the process of kill_with_corral too: it holds
-    the descriptors of corral, and one of them keeps an encrypted home busy.
+    SystemExit, so that the work after the exit still runs, and the child and its
+    children are killed first. corral waits for the process of kill_with_corral
+    too: it holds the descriptors of corral, and one of them keeps an encrypted
+    home busy. SIGTERM stays blocked until corral waits, because before that
+    nothing would kill the child, and again after the first one, because a second
+    one would stop the work after the exit.
     """
+    def terminate(*_):
+        signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
+        sys.exit(128 + signal.SIGTERM)
+
+    def before_exec():
+        die_with_parent()
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})
+
     for signum in (signal.SIGINT, signal.SIGQUIT):
         signal.signal(signum, lambda *_: None)
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(128 + signal.SIGTERM))
+    signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
+    signal.signal(signal.SIGTERM, terminate)
     # bwrap is pid 1 of the sandbox, and /proc/1/environ shows what it got from
     # execve, whatever --clearenv does after. PATH lets each step find the next.
     launch = {**host_env(), "PATH": os.environ.get("PATH", os.defpath), **carried}
-    with subprocess.Popen(command, env=launch, preexec_fn=die_with_parent) as child:
+    with subprocess.Popen(command, env=launch, preexec_fn=before_exec) as child:
         reaper = kill_with_corral(child.pid) if command[0] == "pasta" else None
         try:
+            signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})
             status = child.wait()
         except BaseException:
+            kill_children(child.pid)
             child.kill()
             raise
         finally:

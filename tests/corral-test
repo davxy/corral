@@ -1026,6 +1026,23 @@ reap() {
         wait "$1"; REAPED=$?
     fi
 }
+# ends_with_corral LABEL SIGNAL SECONDS [corral args...] - check that SIGNAL to
+# corral ends corral, and also its sandbox, which sleeps for SECONDS.
+ends_with_corral() {
+    local label=$1 signal=$2 seconds=$3
+    shift 3
+    (cd "$PROJECT" && exec "$CORRAL_BIN" -p "$@" sleep "$seconds") >/dev/null 2>&1 &
+    BGPID=$!
+    if await_sleep "$seconds"; then
+        kill "-$signal" "$BGPID"
+        reap "$BGPID" 2>/dev/null
+        await_gone "$seconds"
+        is "$label" "gone, status $((128 + $(kill -l "$signal")))" \
+           "$(sleeping "$seconds" && echo still there || echo gone), status $REAPED"
+    else
+        bad "$label" 'the sandbox never started'
+    fi
+}
 
 (cd "$PROJECT" && "$CORRAL_BIN" sh -c 'kill -TERM $$' >/dev/null 2>&1)
 is  'a signal death inside gives 128 plus the signal' '143' "$?"
@@ -1044,9 +1061,10 @@ for mode in $modes; do
     seq=$((seq + 1))
     # A sleep already there belongs to a sandbox that an earlier run left
     # behind, and the signals below would go to it instead.
-    if sleeping $((31500 + seq)) || sleeping $((31600 + seq)); then
+    if sleeping $((31500 + seq)) || sleeping $((31600 + seq)) || sleeping $((31800 + seq)); then
         bad "$mode: SIGINT to the group ends the command with 130" 'a stale sandbox of an earlier run is on the host'
         bad "$mode: a killed corral takes the sandbox down" 'a stale sandbox of an earlier run is on the host'
+        bad "$mode: a terminated corral takes the sandbox down" 'a stale sandbox of an earlier run is on the host'
         continue
     fi
     (cd "$PROJECT" && in_group "$CORRAL_BIN" -p -n "$mode" sleep $((31500 + seq))) \
@@ -1063,17 +1081,9 @@ for mode in $modes; do
         bad "$mode: SIGINT to the group ends the command with 130" 'the sandbox never started'
     fi
 
-    (cd "$PROJECT" && exec "$CORRAL_BIN" -p -n "$mode" sleep $((31600 + seq))) >/dev/null 2>&1 &
-    BGPID=$!
-    if await_sleep $((31600 + seq)); then
-        kill -KILL "$BGPID"
-        wait "$BGPID" 2>/dev/null
-        await_gone $((31600 + seq))
-        is "$mode: a killed corral takes the sandbox down" 'gone' \
-           "$(sleeping $((31600 + seq)) && echo still there || echo gone)"
-    else
-        bad "$mode: a killed corral takes the sandbox down" 'the sandbox never started'
-    fi
+    ends_with_corral "$mode: a killed corral takes the sandbox down" KILL $((31600 + seq)) -n "$mode"
+    ends_with_corral "$mode: a terminated corral takes the sandbox down" TERM $((31800 + seq)) \
+                     -n "$mode"
 done
 
 # Ubuntu confines pasta with AppArmor. The kernel clears the parent-death
@@ -1094,18 +1104,50 @@ middle = [sys.executable, "-c",
 os.execv("$(command -v pasta)", ["pasta"] + sys.argv[1:command] + middle + sys.argv[command:])
 EOF
     chmod +x "$TMP/confined/pasta"
-    (cd "$PROJECT" && PATH="$TMP/confined:$PATH" exec "$CORRAL_BIN" -p -n private sleep 31700) \
-        >/dev/null 2>&1 &
-    BGPID=$!
-    if await_sleep 31700; then
-        kill -KILL "$BGPID"
-        wait "$BGPID" 2>/dev/null
-        await_gone 31700
-        is 'private: also where pasta loses the parent-death signal' 'gone' \
-           "$(sleeping 31700 && echo still there || echo gone)"
-    else
-        bad 'private: also where pasta loses the parent-death signal' 'the sandbox never started'
-    fi
+    PATH="$TMP/confined:$PATH" ends_with_corral \
+        'private: also where pasta loses the parent-death signal' KILL 31700 -n private
+    PATH="$TMP/confined:$PATH" ends_with_corral \
+        'private: and so does a terminated corral there' TERM 31800 -n private
+
+    # A SIGTERM can also come before corral waits for the sandbox. The sandbox
+    # then started without corral, or corral waited for a sandbox that nothing
+    # had told to end. A sleep in the test cannot hit these short moments, so
+    # early-term.py runs corral with one step that sends the signal first.
+    cat > "$TMP/early-term.py" <<'EOF'
+import importlib.machinery, importlib.util, os, signal, sys, time
+script, step = sys.argv[1:3]
+del sys.argv[1:3]
+loader = importlib.machinery.SourceFileLoader("corral", script)
+corral = importlib.util.module_from_spec(importlib.util.spec_from_loader("corral", loader))
+loader.exec_module(corral)
+real_step, corral_pid = getattr(corral, step), os.getpid()
+def signal_first(*args):
+    os.kill(corral_pid, signal.SIGTERM)
+    time.sleep(0.3)
+    return real_step(*args)
+setattr(corral, step, signal_first)
+corral.main()
+EOF
+    # early_term LABEL STEP SECONDS - SIGTERM to corral at the start of STEP.
+    early_term() {
+        (cd "$PROJECT" && exec python3 -B "$TMP/early-term.py" "$CORRAL_BIN" "$2" \
+            -p -n private sleep "$3") >/dev/null 2>&1 &
+        BGPID=$!
+        reap "$BGPID" 2>/dev/null
+        sleep 1
+        is "$1" 'gone, status 143' \
+           "$(sleeping "$3" && echo still there || echo gone), status $REAPED"
+    }
+    early_term 'private: SIGTERM before the exec of pasta leaves no sandbox' die_with_parent 31850
+    early_term 'private: SIGTERM right after the start does not hang' kill_with_corral 31851
+    # A second SIGTERM stopped the work of the first before it killed pasta.
+    cat > "$TMP/second-term" <<EOF
+#!/bin/sh
+exec python3 -B "$TMP/early-term.py" "$CORRAL_BIN" kill_children "\$@"
+EOF
+    chmod +x "$TMP/second-term"
+    CORRAL_BIN="$TMP/second-term" ends_with_corral \
+        'private: a second SIGTERM changes nothing' TERM 31852 -n private
 fi
 
 # procfs shows the command line of a process to every uid, and its environment
