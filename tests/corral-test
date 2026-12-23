@@ -433,13 +433,422 @@ done
 
 section 'the terminal'
 
-# The sandbox shares the terminal of the caller. TIOCSTI pushes characters
-# into its input, and the shell that started corral runs them after corral
-# exits. The kernel allows it where dev.tty.legacy_tiocsti is 1 or absent.
-# TIOCLINUX can paste the selection of a text console. corral refuses both
-# with a seccomp filter, so these tests run on a new pseudo-terminal that is
-# the controlling terminal of the sandbox. Without the filter, TIOCSTI gives
-# EIO where the sysctl is 0, and succeeds where it is 1.
+# On a shared terminal, code in the sandbox types into the shell that started
+# corral: with TIOCSTI, or with a query, because the answer of the terminal goes
+# to the program that reads next. A window title comes back as such an answer.
+# With the clipboard query, the sandbox reads the clipboard of the host. So the
+# sandbox gets a terminal of its own, and corral copies between the two. These
+# tests run corral as a user does, from an interactive bash on a terminal that
+# answers queries. They also prove what the copy can break: Ctrl-C, Ctrl-Z,
+# pipelines with a pager, the window size and the settings of the terminal.
+# terminal_case CASE [corral args...] - run one case, and print its result.
+terminal_case() {
+    timeout 40 python3 - "$CORRAL_BIN" "$PROJECT" "$@" <<'EOF'
+import fcntl, os, pty, re, select, shlex, signal, struct, sys, tempfile, termios, time
+from pathlib import Path
+
+corral_path, project, case, *options = sys.argv[1:]
+corral = shlex.join([corral_path, "-p", *options])
+QUERY = re.compile(r"\x1b\[(?P<place>\d+;\d+)H|(?P<cursor>\x1b\[6n)|(?P<title>\x1b\[21t)"
+                   r"|(?P<clipboard>\x1b\]52;c;\?\x07)")
+LEFT = "IFS= read -r -s -d '' -t 0.7 left; printf 'left=%q.\\n' \"$left\""
+KEY = """import os, sys, tty
+data = "" if sys.stdin.isatty() else sys.stdin.read().strip()
+terminal = os.open("/dev/tty", os.O_RDWR)
+tty.setraw(terminal)
+os.write(terminal, b"choose")
+print(data, os.read(terminal, 1).decode(), "chosen")"""
+
+
+def python(code):
+    return "python3 -c " + shlex.quote(code)
+
+
+class Terminal:
+    def __init__(self):
+        self.output = self.all = ""
+        self.scanned = 0
+        self.place = "1;1"
+        self.delay = 0
+        self.step = tempfile.NamedTemporaryFile("w", suffix=".sh")
+        self.shell, self.fd = pty.fork()
+        if self.shell == 0:
+            os.chdir(project)
+            os.environ.update(PS1="READY> ", HISTFILE="/dev/null", TERM="xterm")
+            os.execvp("bash", ["bash", "--norc", "--noprofile", "-i"])
+        self.resize(24, 80)
+        self.expect("READY> ")
+
+    def resize(self, rows, columns):
+        fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("4H", rows, columns, 0, 0))
+
+    def type(self, text):
+        os.write(self.fd, text.encode())
+
+    def run(self, code):
+        """Run CODE in the shell, from a file, so that no echo repeats it."""
+        self.step.seek(0)
+        self.step.truncate()
+        self.step.write(code + "\n")
+        self.step.flush()
+        self.type(f". {self.step.name}\n")
+        self.expect(r"\.sh\r?\n")
+
+    def expect(self, pattern, seconds=15):
+        deadline = time.monotonic() + seconds
+        while not (match := re.search(pattern, self.output, re.S)):
+            left = deadline - time.monotonic()
+            if left <= 0 or not select.select([self.fd], [], [], left)[0]:
+                print(f"no {pattern!r} in {self.output[-300:]!r}, after {self.all[-600:]!r}")
+                sys.exit(1)
+            data = os.read(self.fd, 65536).decode("latin1")
+            self.output += data
+            self.all += data
+            self.answer()
+        self.output = self.output[match.end():]
+        return match
+
+    def answer(self):
+        for query in QUERY.finditer(self.all, self.scanned):
+            self.scanned = query.end()
+            if query["place"]:
+                self.place = query["place"]
+                continue
+            time.sleep(self.delay)
+            if query["cursor"]:
+                self.type(f"\x1b[{self.place}R")
+            elif query["title"]:
+                self.type("\x1b]lINJECTED\x1b\\")
+            else:
+                for part in ("\x1b", "]52;c;c2Vj", "cmV0", "\x07"):
+                    self.type(part)
+                    time.sleep(0.05)
+
+    def stop(self):
+        self.type("\x1a")
+        self.expect("Stopped.*?READY> ")
+
+    def signal_corral(self, signum):
+        """For a corral that has the process id of a subshell, from 'exec'."""
+        children = Path(f"/proc/{self.shell}/task/{self.shell}/children").read_text().split()
+        os.kill(int(children[0]), signum)
+
+
+terminal = Terminal()
+if case == "devices":
+    code = """import os, sys
+print("devices", *(os.fstat(number).st_rdev for number in (0, 1, 2)),
+      open("/proc/self/stat").read().rpartition(")")[2].split()[4], file=sys.stderr)"""
+    terminal.run(python(code))
+    outside = set(terminal.expect(r"devices ([\d ]+)")[1].split())
+    for line in (f"{corral} {python(code)}", f"true | {corral} {python(code)} | cat"):
+        terminal.run(line)
+        inside = set(terminal.expect(r"devices ([\d ]+)")[1].split())
+        print("shared" if outside & inside else "own")
+        terminal.expect("READY> ")
+elif case == "answer-exit":
+    # As over a slow network: the answer comes after the command ended.
+    terminal.delay = 0.2
+    terminal.run(f"{corral} printf '\\033[6n\\033[21tasked'; {LEFT}")
+    terminal.expect("asked")
+    print("left", terminal.expect(r"left=(.*?)\.\r")[1])
+elif case == "answer-stopped":
+    terminal.delay = 0.2
+    terminal.run(f"{corral} sh -c 'printf \"\\033[6n\\033[21tasked\"; kill -TSTP 0; echo resumed'")
+    terminal.expect("asked.*Stopped.*?READY> ")
+    terminal.run(LEFT)
+    print("left", terminal.expect(r"left=(.*?)\.\r")[1])
+    terminal.expect("READY> ")
+    terminal.run("fg")
+    print(terminal.expect("resumed")[0])
+elif case == "answer-background":
+    # The shell reads the terminal here, so the answer would go to it at once.
+    terminal.run(f"{corral} sh -c 'printf \"\\033[31mred\\033[6n\\033[21tasked\"' & wait; {LEFT}")
+    print(ascii(terminal.expect(r"\S*red\S*asked")[0]))
+    print("left", terminal.expect(r"left=(.*?)\.\r")[1])
+elif case == "clipboard":
+    code = """import os, select, tty
+tty.setraw(0)
+os.write(1, b"\\033]52;c;?\\007asked")
+seen = b""
+while select.select([0], [], [], 3)[0] and not seen.endswith(b"k"):
+    seen += os.read(0, 100)
+print("seen", ascii(seen), "end")"""
+    terminal.run(f"{corral} {python(code)}; echo \"status=$?.\"")
+    terminal.expect("asked")
+    time.sleep(0.3)
+    terminal.type("k")
+    print(terminal.expect(r"seen (.*?) end")[1])
+elif case == "copy":
+    terminal.run(f"{corral} printf '\\033]52;c;Y29weQ==\\007done'")
+    print(ascii(terminal.expect(r"\S*done")[0]))
+elif case == "input":
+    terminal.run(f"{corral} sh -c 'echo ready; read -r line; echo \"got $line.\"; exit 7'; echo \"status=$?.\"")
+    terminal.expect("ready")
+    terminal.type("hello\n")
+    print(terminal.expect(r"got (\w*)\.")[1], terminal.expect(r"status=(\d+)\.")[1])
+elif case == "early-end":
+    # 'script' sends Ctrl-D at once when its own input ends.
+    terminal.run(f"echo ready; sleep 0.3; {corral} cat; echo \"status=$?.\"")
+    terminal.expect("ready")
+    terminal.type("early\n\x04")
+    print(terminal.expect(r"status=(\d+)\.")[1])
+elif case == "interrupt":
+    terminal.run(f"{corral} sh -c 'echo ready; sleep 20'; echo \"status=$?.\"")
+    terminal.expect("ready")
+    terminal.type("\x03")
+    print(terminal.expect(r"status=(\d+)\.")[1])
+elif case == "size":
+    code = """import os, signal, time
+def show(*_):
+    os.write(1, b"size %d %d end\\n" % os.get_terminal_size())
+signal.signal(signal.SIGWINCH, show)
+show()
+time.sleep(5)"""
+    terminal.run(f"{corral} {python(code)}")
+    print(terminal.expect("size ([0-9 ]+) end")[1])
+    terminal.resize(40, 120)
+    print(terminal.expect("size ([0-9 ]+) end")[1])
+elif case == "suspend":
+    terminal.run(f"{corral} sh -c 'echo ready; read -r line; echo \"got $line.\"'")
+    terminal.expect("ready")
+    terminal.stop()
+    terminal.run("stty -a")
+    print(terminal.expect(r"(-?icanon)")[1])
+    terminal.expect("READY> ")
+    terminal.run("fg")
+    terminal.type("more\n")
+    print(terminal.expect(r"got (\w*)\.")[1])
+elif case == "suspend-loud":
+    # Another job of the sandbox goes on and prints, and must not hold the stop.
+    loud = "import time\nwhile True: print('loud', flush=True); time.sleep(0.01)"
+    terminal.run(f"{corral} sh -c 'setsid python3 -c \"$0\" & sleep 0.3; echo ready; sleep 20' {shlex.quote(loud)}")
+    terminal.expect("ready")
+    terminal.type("\x1a")
+    print(terminal.expect("(Stopped).*?READY> ")[1])
+elif case == "background":
+    terminal.run(f"{corral} sh -c 'echo ready; sleep 1; echo finished'")
+    terminal.expect("ready")
+    terminal.stop()
+    terminal.run("bg")
+    print(terminal.expect("finished")[0])
+elif case == "shell":
+    prompt = r"bash-[\d.]+[$#] "
+    terminal.run(f"{corral} bash --norc --noprofile -i; echo \"status=$?.\"")
+    terminal.expect(prompt)
+    terminal.type("sleep 20\n")
+    time.sleep(0.5)
+    terminal.type("\x1a")
+    print(terminal.expect(f"(Stopped).*?{prompt}")[1])
+    terminal.type("kill -9 %1; sleep 0.3; jobs; exit 5\n")
+    print(terminal.expect(r"status=(\d+)\.")[1])
+elif case == "settings":
+    code = "import time, tty; tty.setraw(0); print('ready', flush=True); time.sleep(%s)"
+    check = '[ "$before" = "$(stty -g)" ] && echo result=same || echo result=changed; stty sane'
+    terminal.run(f"before=$(stty -g); {corral} {python(code % 0)}; {check}")
+    print(terminal.expect(r"ready.*result=(\w+)")[1])
+    terminal.expect("READY> ")
+    terminal.run(f"before=$(stty -g); (exec {corral} {python(code % 20)}); echo \"status=$?.\"; {check}")
+    terminal.expect("ready")
+    terminal.signal_corral(signal.SIGTERM)
+    print(terminal.expect(r"status=(\d+)\.")[1], terminal.expect(r"result=(\w+)")[1])
+elif case in ("killed", "closed"):
+    seconds = f"31.{os.getpid()}"
+    terminal.run(f"(exec {corral} sh -c 'echo ready; sleep {seconds}')")
+    terminal.expect("ready")
+    if case == "killed":
+        terminal.signal_corral(signal.SIGKILL)
+    else:
+        os.close(terminal.fd)
+    for _ in range(50):
+        time.sleep(0.1)
+        alive = 0
+        for entry in Path("/proc").glob("[0-9]*/cmdline"):
+            try:
+                alive += entry.read_bytes() == f"sleep\0{seconds}\0".encode()
+            except OSError:
+                pass
+        if not alive:
+            break
+    print(alive)
+elif case == "pager":
+    # Both want the keys. The pager had them first, and it keeps a key that
+    # comes while it works.
+    terminal.run(f"{corral} sh -c 'sleep 0.5; stty -isig < /dev/tty; echo text; sleep 1; echo more' | "
+                 "sh -c 'stty -icanon -echo < /dev/tty; sleep 2; key=$(head -c 1 < /dev/tty); "
+                 "stty icanon echo < /dev/tty; echo \"pager $key.\"; cat'")
+    time.sleep(1.4)
+    terminal.type("q")
+    print(terminal.expect(r"pager (\w*)\.")[1], terminal.expect("more")[0])
+elif case == "password":
+    # As 'corral tar | ssh host' does: the question comes late, when corral has
+    # looked at the terminal a few times, and the answer is not for the sandbox.
+    terminal.run(f"{corral} bash -c 'read -r -t 3 line < /dev/tty; echo \"$line\"end' | sh -c 'sleep 1.2; "
+                 "stty -echo < /dev/tty; echo asks; read -r word < /dev/tty; stty echo < /dev/tty; "
+                 "echo \"word $word.\"; cat'")
+    terminal.expect("asks")
+    time.sleep(0.7)
+    terminal.type("secret\r")
+    print(terminal.expect(r"word (\w*)\.")[1], ascii(terminal.expect(r"\n(.*?)end")[1]))
+elif case == "sleepy-source":
+    # The left side is a copy of the shell, which holds the terminal open.
+    terminal.run(f"{{ sleep 20; }} | {corral} {python(KEY.replace('sys.stdin.read()', repr('data')))}")
+    terminal.expect("choose")
+    terminal.type("x")
+    print(terminal.expect(r"data (\w) chosen")[0])
+elif case == "asks":
+    # As ssh and git do, which ask on /dev/tty when they are in a pipeline.
+    terminal.run(f"echo data | {corral} sh -c 'read -r data; echo \"asks $data\" >&2; "
+                 "read -r key < /dev/tty; echo \"key $key.\"' | cat")
+    terminal.expect("asks data")
+    terminal.type("yes\n")
+    print(terminal.expect(r"key (\w*)\.")[1])
+elif case == "substitution":
+    # As a menu does: the choice goes to a variable.
+    terminal.run(f"result=$({corral} {python(KEY)}); echo \"$result\"")
+    terminal.expect("choose")
+    terminal.type("x")
+    print(terminal.expect(r"(\w) chosen")[0])
+elif case == "two":
+    # The last one gets the keys, as 'corral git log | corral less' needs.
+    terminal.run(f"{corral} echo data | {corral} {python(KEY)}")
+    terminal.expect("choose")
+    terminal.type("x")
+    print(terminal.expect(r"data (\w) chosen")[0])
+elif case == "tee":
+    # In raw mode the lines of 'tee' would start where the last one ended.
+    terminal.run(f"{corral} sh -c 'stty -echo; sleep 0.6; echo one; echo two; read -r key; "
+                 "echo \"key $key.\"' | tee /dev/null")
+    print(ascii(terminal.expect(r"one\r*\ntwo\r*\n")[0]))
+    terminal.type("a\n")
+    print(terminal.expect(r"key (\w*)\.")[1])
+elif case == "flood":
+    # Input that the command does not read yet must not stop its output. It is
+    # more than the kernel holds.
+    code = """import sys, time
+print("ready", flush=True)
+time.sleep(0.5)
+for number in range(20000): print(number)
+print("sum", sum(int(sys.stdin.readline()) for _ in range(20000)), "end")"""
+    terminal.run(f"{corral} {python(code)}")
+    terminal.expect("ready")
+    typed = "".join(f"{number}\n" for number in range(20000)).encode()
+    os.set_blocking(terminal.fd, False)
+    deadline = time.monotonic() + 20
+    while typed and time.monotonic() < deadline:
+        ready, writable, _ = select.select([terminal.fd], [terminal.fd], [], 1)
+        if ready:
+            terminal.output += os.read(terminal.fd, 65536).decode("latin1")
+        if writable:
+            try:
+                typed = typed[os.write(terminal.fd, typed[:4096]):]
+            except BlockingIOError:
+                pass
+    print(terminal.expect(r"19999\r*\n.*sum (\d+) end")[1])
+elif case == "complete":
+    # A slow terminal: the command ends while a part of its output still waits.
+    terminal.run(f"{corral} sh -c 'echo ready; seq 18000; printf last-word'; echo over")
+    terminal.expect("ready")
+    time.sleep(1.5)
+    print(terminal.expect(r"18000\r*\n(.*?)over")[1])
+elif case == "hangup":
+    result = Path(project, f"hangup-{os.getpid()}")
+    line = f"{corral} sh -c 'sleep 2; echo survived > {result}'"
+    terminal.run(f"nohup {line} > /dev/null 2>&1 & sleep 1; echo ready")
+    terminal.expect("ready")
+    os.close(terminal.fd)
+    for _ in range(60):
+        time.sleep(0.1)
+        if result.exists() and result.read_text():
+            break
+    print(result.read_text().strip() if result.exists() else "died")
+    result.unlink(missing_ok=True)
+EOF
+}
+TERMINAL_CASES='devices answer-exit answer-stopped answer-background clipboard copy input early-end
+    interrupt size suspend suspend-loud background shell settings killed closed pager
+    password asks substitution two sleepy-source tee flood complete hangup'
+mkdir -p "$TMP/terminal"
+# Most of a case is a wait, so all cases of a mode run at the same time.
+for mode in $modes; do
+    pids=()
+    for case in $TERMINAL_CASES; do
+        terminal_case "$case" -n "$mode" > "$TMP/terminal/$mode-$case" 2>&1 &
+        pids+=($!)
+    done
+    wait "${pids[@]}"
+done
+# on_own_terminal CASE EXPECTED LABEL - check the result of CASE in each mode.
+on_own_terminal() {
+    for mode in $modes; do
+        is "$mode: $3" "$2" "$(cat "$TMP/terminal/$mode-$1")"
+    done
+}
+on_own_terminal devices $'own\nown' 'the sandbox has a terminal of its own, also in a pipeline'
+on_own_terminal answer-exit "left ''" 'an answer that comes after the exit does not reach the shell'
+on_own_terminal answer-stopped $'left \'\'\nresumed' 'nor does one that comes after a stop'
+on_own_terminal answer-background "'\\x1b[31mred[6n[21tasked'"$'\nleft \'\'' \
+                'in the background only the colors get out, not the queries'
+on_own_terminal clipboard "b'\\x1b]52;\\x07k'" 'the sandbox cannot read the clipboard'
+on_own_terminal copy "'\\x1b]52;c;Y29weQ==\\x07done'" 'but it can write to it'
+on_own_terminal input 'hello 7' 'the command gets the input, and corral gives its status'
+on_own_terminal early-end '0' 'a Ctrl-D before the start ends the input'
+on_own_terminal interrupt '130' 'Ctrl-C interrupts the command'
+on_own_terminal size $'80 24\n120 40' 'the command gets the window size and each change'
+on_own_terminal suspend $'icanon\nmore' 'Ctrl-Z gives the shell its terminal back, and fg goes on'
+on_own_terminal suspend-loud 'Stopped' 'also while another job of the sandbox prints'
+on_own_terminal background 'finished' 'bg goes on too'
+on_own_terminal shell $'Stopped\n5' 'a shell in the sandbox has job control'
+on_own_terminal settings $'same\n143 same' 'an exit and SIGTERM restore the terminal settings'
+on_own_terminal killed '0' 'the sandbox dies with corral'
+on_own_terminal closed '0' 'and with the terminal'
+on_own_terminal pager 'q more' 'a pager after corral keeps the keys'
+on_own_terminal password "secret ''" 'a password for another program does not reach the sandbox'
+on_own_terminal asks 'yes' 'a command in a pipeline can ask on the terminal'
+on_own_terminal substitution 'x chosen' 'so can one in a command substitution'
+on_own_terminal two 'data x chosen' 'and the last of two sandboxes in a pipeline'
+on_own_terminal sleepy-source 'data x chosen' 'a shell on the left side does not hold the keys'
+on_own_terminal tee "'one\\r\\ntwo\\r\\n'"$'\na' 'another program of the pipeline can print lines'
+on_own_terminal flood '199990000' 'much input and much output at the same time arrive'
+on_own_terminal complete 'last-word' 'the last output before the exit arrives'
+on_own_terminal hangup 'survived' 'with nohup, the sandbox survives the end of the terminal'
+
+# The answers and the queries have more forms than one terminal sends. The
+# answer to a clipboard query can start with one byte, in the 8-bit mode of
+# xterm, and that byte is also a part of UTF-8 characters, such as a quote.
+relay_result() {
+    python3 - "$CORRAL_BIN" "$@" <<'EOF'
+import ast, sys
+corral = {"__name__": "corral"}
+exec(open(sys.argv[1]).read(), corral)
+kind, *parts = [sys.argv[2], *(ast.literal_eval(f"b'{part}'") for part in sys.argv[3:])]
+if kind == "keys":
+    relay = object.__new__(corral["TerminalRelay"])
+    relay.typed, relay.in_clipboard = b"", False
+    print(ascii(b"".join(relay.without_clipboard(part) for part in parts))[2:-1])
+else:
+    print(ascii(corral["without_queries"](parts[0]))[2:-1])
+EOF
+}
+is 'an answer in the 8-bit mode is empty too' 'a\x9d52;\x9cb' \
+   "$(relay_result keys 'a\x9d52;c;c2Vj\x9cb')"
+is 'so is the answer of the kitty protocol' '\x1b]5522;\x1b\\b' \
+   "$(relay_result keys '\x1b]5522;type=read;c2Vj\x1b\\b')"
+is 'a quote before the same digits is plain text' '\xe2\x80\x9d52;text' \
+   "$(relay_result keys '\xe2\x80\x9d52;text')"
+is 'Ctrl-C gets through an answer without an end' '\x1b]52;\x03a' \
+   "$(relay_result keys '\x1b]52;c;c2Vj' 'cmV0\x03a')"
+is 'colors, cursor moves and erase are not queries' '\x1b[1;31ma\x1b[0m\x1b[2;3H\x1b[K\x1b[?25l' \
+   "$(relay_result output '\x1b[1;31ma\x1b[0m\x1b[2;3H\x1b[K\x1b[?25l')"
+is 'a color query, a device query and ENQ are' 'abcd' \
+   "$(relay_result output 'a\x1b]11;?\x07b\x1bP+q544e\x1b\\c\x05d')"
+is 'the 8-bit form of an escape is one too' 'a6n' "$(relay_result output 'a\xc2\x9b6n')"
+
+# TIOCSTI pushes characters into the input of a terminal, and TIOCLINUX can
+# paste the selection of a text console. The own terminal already keeps them
+# from the caller. corral also refuses both with a seccomp filter. Without the
+# filter, TIOCSTI gives EIO where dev.tty.legacy_tiocsti is 0, and succeeds
+# where it is 1.
 # tty_ioctls [corral args...] - the result of each ioctl, one per line.
 tty_ioctls() {
     python3 - "$CORRAL_BIN" "$PROJECT" "$@" <<'EOF' | tr -d '\r' | sed -n '/^__B__$/,/^__E__$/{//!p;}'
@@ -2962,6 +3371,16 @@ done
 is 'a start replaces a link in the place of a generated file' 'linked' \
    "$(probe "$PROJECT" 'getent passwd "$(id -u)" | cut -d: -f1' -u linked)"
 is 'and does not write through it' 'host' "$(cat "$TMP/host-file")"
+# Another start can be about to mount a generated file, and bwrap refuses one
+# that is replaced: 5 of 400 starts at the same time failed. So a good file
+# stays, and only one with other content is replaced.
+before=$(stat -c '%n %i' "$TMP/homes/.corral/linked/"*)
+probe "$PROJECT" true -u linked
+is 'the next start leaves the good files in place' "$before" \
+   "$(stat -c '%n %i' "$TMP/homes/.corral/linked/"*)"
+echo old > "$TMP/homes/.corral/linked/passwd"
+is 'and replaces one with other content' 'linked' \
+   "$(probe "$PROJECT" 'getent passwd "$(id -u)" | cut -d: -f1' -u linked)"
 rm -r "$TMP/homes/.corral/linked"
 ln -s "$TMP/host-directory" "$TMP/homes/.corral/linked"
 corral_err "$PROJECT" -u linked true
@@ -3674,30 +4093,6 @@ is  'an absent sysctl is ok' 'ok' "${row%% *}"
 has 'and says so' 'absent' "$row"
 row=$(sysctl_row user.max_user_namespaces 0 fails)
 is  'a zero namespace limit fails' 'FAIL' "${row%% *}"
-
-# corral blocks TIOCSTI on the machines its filter knows. Elsewhere, the row
-# warns where the kernel allows TIOCSTI: before 6.2 the sysctl is absent and
-# TIOCSTI always works.
-tiocsti_row() {
-    python3 - "$CORRAL_BIN" "$@" <<'EOF'
-import sys
-corral = {"__name__": "corral"}
-exec(open(sys.argv[1]).read(), corral)
-value, filtered = sys.argv[2], sys.argv[3] == "filtered"
-state, detail = corral["tiocsti_row"](None if value == "absent" else value, filtered)
-print(state, detail)
-EOF
-}
-has 'check reports dev.tty.legacy_tiocsti' 'dev.tty.legacy_tiocsti' "$CHECK_ALL"
-row=$(tiocsti_row 1 filtered)
-is  'TIOCSTI allowed by the kernel is ok with the filter' 'ok' "${row%% *}"
-has 'and the row says that corral blocks it' 'seccomp' "$row"
-row=$(tiocsti_row 1 unfiltered)
-is  'TIOCSTI allowed by the kernel warns without the filter' 'warn' "${row%% *}"
-row=$(tiocsti_row absent unfiltered)
-is  'so does a kernel without the sysctl' 'warn' "${row%% *}"
-row=$(tiocsti_row 0 unfiltered)
-is  'TIOCSTI refused by the kernel is ok without the filter' 'ok' "${row%% *}"
 
 
 section 'mounts inside the project'

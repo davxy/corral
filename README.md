@@ -66,7 +66,6 @@ user namespace                                ok    bwrap can create one
 kernel.apparmor_restrict_unprivileged_userns  ok    absent
 kernel.unprivileged_userns_clone              ok    1
 user.max_user_namespaces                      ok    2147483647
-dev.tty.legacy_tiocsti                        ok    0, and the seccomp filter of corral refuses TIOCSTI
 pasta                                         ok    pasta 2026_07_28.f8df3f1
 wg                                            ok    wireguard-tools v1.0.20260223 - https://git.zx2c4.com/wireguard-tools/
 cryfs                                         ok    CryFS Version 1.0.3
@@ -549,10 +548,23 @@ mount it, for example `-m ~/.config/fish:~/.config/fish`.
 The sandbox runs as your uid and gid, with no capabilities, also when you
 start corral as root. Host files that root owns show as `nobody`.
 
-A seccomp filter refuses the `TIOCSTI` and `TIOCLINUX` ioctls. Without it, a
-process in the sandbox could type a command into the shell that started
-corral. The filter covers x86_64, aarch64 and riscv64. Elsewhere,
-`corral check` warns when the kernel allows `TIOCSTI`.
+The sandbox has a terminal of its own, and corral copies between it and yours,
+as `tmux` does. On a shared terminal, a process in the sandbox could type a
+command into the shell that started corral. On x86_64, aarch64 and riscv64, a
+seccomp filter also refuses the `TIOCSTI` and `TIOCLINUX` ioctls.
+
+- What you type while the sandbox runs goes to the sandbox. The shell does not
+  get the rest of it after the exit.
+- The sandbox can write to your clipboard with the escape sequence OSC 52, but
+  the answer to a query of the clipboard arrives empty.
+- An answer of your terminal that comes after the exit is dropped. corral waits
+  for it, at most one second.
+- In a pipeline, such as `corral make | less`, the keys are for the other
+  programs. The sandbox gets them when it changes the settings of its terminal,
+  as a menu or a password prompt does, or when no program takes a line that you
+  typed. While corral does not read the keys, also in the background, it
+  removes the queries to the terminal from the output.
+- After a `kill -9` of corral, your terminal stays in raw mode. Type `reset`.
 
 ## Limits
 

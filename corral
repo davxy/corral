@@ -9,9 +9,11 @@ import filecmp
 import getpass
 import ipaddress
 import json
+import math
 import os
 import platform
 import pwd
+import random
 import re
 import select
 import shlex
@@ -22,8 +24,11 @@ import struct
 import subprocess
 import sys
 import tempfile
+import termios
 import time
 import tomllib
+import traceback
+import tty
 from datetime import datetime
 from pathlib import Path
 
@@ -146,9 +151,20 @@ HIDDEN = (
 # caller can read them, and an agent can send them out, as with the home.
 PRIVATE = ("/var/lib/systemd/coredump", "/var/crash", "/var/log/journal", "/media")
 
-# The sandbox shares the terminal of the caller. TIOCSTI types into its input,
-# and the shell that started corral runs it after corral exits. TIOCLINUX
-# pastes the selection of a text console. PowerPC and MIPS use other numbers.
+# What the terminal shows without an answer: colors, cursor moves, erase, and a
+# few modes. Any other escape can be a query, and some have an answer that holds
+# text of the sandbox, such as the window title.
+ESCAPE = re.compile(rb"(\x1b\[[\d;:]*[@-HJ-MPSTXdfmr]|\x1b\[\?(?:7|25|1049|2004)[hl])"
+                    rb"|\x1b[]PX^_][^\x07\x1b]*(?:\x07|\x1b\\)?|[\x05\x1b]|\xc2[\x80-\x9f]")
+PARTIAL_ESCAPE = re.compile(rb"(?:\x1b(?:\[[\d;:?]{0,40})?|\xc2)?\Z")
+
+# The start of the answer to a clipboard query: OSC 52, or OSC 5522 in kitty. OSC
+# is 'ESC ]', or one byte that is not a part of a UTF-8 character.
+CLIPBOARD_ANSWER = re.compile(rb"(?:\x1b\]|\xc2\x9d|(?<![\x80-\xff])\x9d)5(?:2|522);\Z")
+
+# TIOCSTI types into the input of a terminal, and TIOCLINUX pastes the selection
+# of a text console. The sandbox has a terminal of its own, so this is a second
+# protection of the caller. PowerPC and MIPS use other numbers.
 TTY_REQUESTS = (0x5412, 0x541C)
 
 # For each machine, the system calls that are ioctl, as the AUDIT_ARCH value
@@ -382,6 +398,11 @@ def printable(text):
                    else ascii(character)[1:-1] for character in text)
 
 
+def without_queries(data):
+    """DATA with only the escapes that the terminal does not answer."""
+    return ESCAPE.sub(lambda match: match[1] or b"", data)
+
+
 def generated_dir(homes, username):
     # A leading dot is not a legal username, so this cannot collide with one.
     return homes / ".corral" / username
@@ -399,7 +420,10 @@ def make_generated_dir(homes, username):
 
 
 def write_generated(path, content):
-    """Put a new file in the place of PATH, which does not follow a link there."""
+    """Put a new file in the place of PATH, which does not follow a link there.
+    A good file stays: bwrap cannot mount one that another start replaces."""
+    if not path.is_symlink() and path.is_file() and path.read_bytes() == content:
+        return
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as file:
         file.write(content)
         os.fchmod(file.fileno(), 0o644)
@@ -1410,13 +1434,16 @@ def kill_children(parent):
 def kill_with_corral(child):
     """Fork a process that kills CHILD and its children if corral ends first, and
     return its pid. The exec into the AppArmor profile of pasta clears the signal
-    of die_with_parent.
+    of die_with_parent. The process joins the group of CHILD: when a program of
+    the sandbox stops the group, AppArmor keeps that from pasta, but not from here.
     """
     corral = os.pidfd_open(os.getpid())
     sandbox = os.pidfd_open(child)
     reaper = os.fork()
     if reaper == 0:
         try:
+            with contextlib.suppress(OSError):
+                os.setpgid(0, os.getpgid(child))
             ready, _, _ = select.select([corral, sandbox], [], [])
             if sandbox not in ready:
                 kill_children(child)
@@ -1428,33 +1455,48 @@ def kill_with_corral(child):
     return reaper
 
 
-def run_sandbox(command, carried):
-    """Run the sandbox and wait for it, so that work after the exit has a process.
+def end_on_sigterm():
+    """Make SIGTERM raise SystemExit, so that the work after the exit still runs.
 
-    Ctrl-C reaches the whole foreground group, corral included. The command
-    handles it; corral only waits. A Python handler rather than SIG_IGN,
-    because an ignored signal survives exec and the command would start deaf
-    to Ctrl-C. The child takes SIGKILL when corral dies. SIGTERM raises
-    SystemExit, so that the work after the exit still runs, and the child and its
-    children are killed first. corral waits for the process of kill_with_corral
-    too: it holds the descriptors of corral, and one of them keeps an encrypted
-    home busy. SIGTERM stays blocked until corral waits, because before that
-    nothing would kill the child, and again after the first one, because a second
-    one would stop the work after the exit.
+    It stays blocked until the caller unblocks it, because before that nothing
+    would kill the child, and again after the first one, because a second one
+    would stop the work after the exit.
     """
     def terminate(*_):
         signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
         sys.exit(128 + signal.SIGTERM)
 
+    signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
+    signal.signal(signal.SIGTERM, terminate)
+
+
+def run_and_wait(command, carried, terminal=None):
+    """Run the sandbox and wait for it, so that work after the exit has a process.
+
+    Ctrl-C can reach this process too. The command handles it; corral only
+    waits. A Python handler rather than SIG_IGN, because an ignored signal
+    survives exec and the command would start deaf to Ctrl-C. The child takes
+    SIGKILL when corral dies. At SIGTERM the child and its children are killed.
+    corral waits for the process of kill_with_corral too: it holds the
+    descriptors of corral, and one of them keeps an encrypted home busy.
+
+    With TERMINAL, this process leads its session, and the command gets a group
+    of its own: the kernel ignores Ctrl-Z in a group whose parent is in another
+    session. When the command stops, this process stops too, and corral sees it.
+    """
     def before_exec():
         die_with_parent()
+        if terminal is not None:
+            os.setpgid(0, 0)
+            signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTTOU})
+            os.tcsetpgrp(terminal, os.getpid())
+            signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTTOU})
         signal.signal(signal.SIGTERM, signal.SIG_DFL)
         signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})
 
     for signum in (signal.SIGINT, signal.SIGQUIT):
         signal.signal(signum, lambda *_: None)
-    signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
-    signal.signal(signal.SIGTERM, terminate)
+    end_on_sigterm()
     # bwrap is pid 1 of the sandbox, and /proc/1/environ shows what it got from
     # execve, whatever --clearenv does after. PATH lets each step find the next.
     launch = {**host_env(), "PATH": os.environ.get("PATH", os.defpath), **carried}
@@ -1462,6 +1504,13 @@ def run_sandbox(command, carried):
         reaper = kill_with_corral(child.pid) if command[0] == "pasta" else None
         try:
             signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})
+            while terminal is not None:
+                changed = os.waitid(os.P_PGID, child.pid, os.WSTOPPED | os.WEXITED | os.WNOWAIT)
+                if changed.si_code != os.CLD_STOPPED:
+                    break
+                os.waitid(os.P_PID, changed.si_pid, os.WSTOPPED)
+                os.kill(os.getpid(), signal.SIGSTOP)
+                os.killpg(child.pid, signal.SIGCONT)
             status = child.wait()
         except BaseException:
             kill_children(child.pid)
@@ -1471,6 +1520,308 @@ def run_sandbox(command, carried):
             if reaper:
                 os.waitpid(reaper, 0)
     return 128 - status if status < 0 else status
+
+
+def caller_terminal():
+    """A path that opens the terminal of the caller, or None without one. The
+    command can open /dev/tty also when nothing else leads to the terminal."""
+    descriptors = [f"/proc/self/fd/{number}" for number in range(3) if os.isatty(number)]
+    for path in ["/dev/tty", *descriptors]:
+        with contextlib.suppress(OSError):
+            os.close(os.open(path, os.O_WRONLY | os.O_NOCTTY))
+            return path
+    return None
+
+
+class TerminalRelay:
+    """The terminal of the caller, and a new one for the sandbox.
+
+    On a shared terminal the sandbox could type into the shell that started
+    corral: with TIOCSTI, or with a query whose answer comes after the exit. So
+    corral copies the bytes between the two. It reads the keys only in the
+    foreground, and in a pipeline only when they are for the sandbox.
+    """
+    CHUNK = 65536
+    # Seconds between two looks at a terminal that corral does not read.
+    LOOK = 0.3
+
+    def __init__(self, path):
+        self.path = path
+        self.display = os.open(path, os.O_WRONLY | os.O_NOCTTY)
+        self.keys = None
+        self.leader, self.follower = os.openpty()
+        os.set_blocking(self.leader, False)
+        self.pending = b""
+        self.partial = b""
+        self.typed = b""
+        self.in_clipboard = False
+        self.queried = False
+        self.pipeline = not (os.isatty(0) and os.isatty(1))
+        self.line_waits = False
+        self.next_look = 0
+        termios.tcsetattr(self.follower, termios.TCSANOW, termios.tcgetattr(self.display))
+        self.first_settings = termios.tcgetattr(self.follower)
+        self.copy_size()
+
+    def copy_size(self, *_):
+        with contextlib.suppress(OSError):
+            size = fcntl.ioctl(self.display, termios.TIOCGWINSZ, bytes(8))
+            fcntl.ioctl(self.leader, termios.TIOCSWINSZ, size)
+
+    def pass_signal(self, signum, _):
+        """Give a signal to what runs in the foreground of the sandbox."""
+        with contextlib.suppress(OSError):
+            group = os.tcgetpgrp(self.leader)
+            if group > 0:
+                os.killpg(group, signum)
+
+    def in_foreground(self):
+        try:
+            return os.tcgetpgrp(self.display) == os.getpgrp()
+        except OSError as error:
+            # ENOTTY: not the controlling terminal, so no shell takes it back.
+            return error.errno == errno.ENOTTY
+
+    def for_sandbox(self, keys, settings):
+        """Whether the keys of a pipeline are for the sandbox.
+
+        A pager, or an ssh that asks for a password, changes the settings of the
+        terminal, and then the keys are for that program. They are for the
+        sandbox when it changed the settings of its own terminal, or when a line
+        waits that no program took since the last look.
+        """
+        usual = termios.ICANON | termios.ECHO
+        if settings[3] & usual != usual:
+            self.line_waits = False
+            return False
+        waited, self.line_waits = self.line_waits, bool(select.select([keys], [], [], 0)[0])
+        return (waited and self.line_waits
+                or termios.tcgetattr(self.leader) != self.first_settings)
+
+    def take_keys(self):
+        self.next_look = time.monotonic() + self.LOOK
+        if not self.in_foreground():
+            return
+        keys = os.open(self.path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY)
+        settings = termios.tcgetattr(self.display)
+        if self.pipeline and not self.for_sandbox(keys, settings):
+            os.close(keys)
+            return
+        self.keys, self.saved = keys, settings
+        self.read_lines()
+        tty.setraw(self.display, termios.TCSANOW)
+        if self.pipeline:
+            self.copy_output_mode()
+        self.copy_size()
+
+    def read_lines(self):
+        """Take the lines that wait before raw mode: it turns a Ctrl-D among them,
+        such as the one that 'script' sends, into a zero byte."""
+        with contextlib.suppress(BlockingIOError):
+            while self.saved[3] & termios.ICANON:
+                line = os.read(self.keys, self.CHUNK)
+                self.pending += line or self.saved[6][termios.VEOF]
+                if not line:
+                    return
+
+    def give_keys_back(self):
+        if self.keys is None:
+            return
+        if self.in_foreground():
+            # A SIGTERM can end the wait for the answers.
+            try:
+                self.discard_answers()
+            finally:
+                termios.tcsetattr(self.display, termios.TCSAFLUSH, self.saved)
+        os.close(self.keys)
+        self.keys = None
+
+    def discard_answers(self):
+        """Read the answers of the terminal to what the sandbox asked.
+
+        A terminal answers in order, but over a network it takes a moment. So
+        corral asks for the position of the cursor at a place that the sandbox
+        cannot guess, and all that comes before that answer is old.
+        """
+        if not self.queried:
+            return
+        self.queried = False
+        rows, columns = os.get_terminal_size(self.display)[::-1]
+        row, column = random.randint(1, rows or 24), random.randint(1, columns or 80)
+        self.write(f"\x1b\\\x1b7\x1b[?6l\x1b[{row};{column}H\x1b[6n\x1b8".encode())
+        answers, deadline = b"", time.monotonic() + 1
+        while f"\x1b[{row};{column}R".encode() not in answers:
+            left = deadline - time.monotonic()
+            if left <= 0 or not select.select([self.keys], [], [], left)[0]:
+                return
+            with contextlib.suppress(BlockingIOError):
+                answers += os.read(self.keys, self.CHUNK)
+
+    def write(self, data):
+        # The terminal can be gone, and 'nohup' lets the sandbox live on.
+        with contextlib.suppress(OSError):
+            while data:
+                data = data[os.write(self.display, data):]
+
+    def show_output(self):
+        """Copy what the sandbox wrote. False at the end."""
+        try:
+            data = os.read(self.leader, self.CHUNK)
+        except BlockingIOError:
+            return True
+        except OSError:
+            return False
+        if self.keys is None:
+            # The answer would go to the program that reads the terminal now.
+            data = self.partial + data
+            self.partial = PARTIAL_ESCAPE.search(data)[0]
+            data = without_queries(data.removesuffix(self.partial))
+        else:
+            data, self.partial = self.partial + data, b""
+            self.queried = self.queried or without_queries(data) != data
+            if self.pipeline:
+                self.copy_output_mode()
+        self.write(data)
+        return True
+
+    def copy_output_mode(self):
+        """The other programs of the pipeline write to the terminal too, and in
+        raw mode a line of them would start where the last one ended."""
+        mode = termios.tcgetattr(self.leader)[1]
+        settings = termios.tcgetattr(self.display)
+        if settings[1] != mode:
+            settings[1] = mode
+            termios.tcsetattr(self.display, termios.TCSANOW, settings)
+
+    def show_rest(self, seconds=math.inf):
+        end = time.monotonic() + seconds
+        while (time.monotonic() < end and select.select([self.leader], [], [], 0.05)[0]
+               and self.show_output()):
+            pass
+
+    def read_keys(self):
+        try:
+            data = os.read(self.keys, self.CHUNK)
+        except BlockingIOError:
+            return
+        except OSError:
+            data = b""
+        if not data:
+            os.close(self.keys)
+            self.keys = None
+        self.pending += self.without_clipboard(data)
+
+    def without_clipboard(self, data):
+        """DATA without the content of the clipboard, which some terminals send
+        when a program asks for it. The start of such an answer stays, and a
+        control character ends it, so that Ctrl-C always gets through."""
+        kept = bytearray()
+        for byte in data:
+            if self.in_clipboard and (byte >= 0x20 and byte != 0x9c or byte in b"\r\n"):
+                continue
+            kept.append(byte)
+            self.typed = self.typed[-8:] + bytes([byte])
+            self.in_clipboard = CLIPBOARD_ANSWER.search(self.typed) is not None
+        return bytes(kept)
+
+    def write_pending(self):
+        with contextlib.suppress(BlockingIOError):
+            self.pending = self.pending[os.write(self.leader, self.pending):]
+
+    def stop(self, session):
+        """Stop as the sandbox did, and go on with it when the shell says so.
+        Another job of the sandbox can still run, and print without an end."""
+        self.show_rest(0.5)
+        # The kernel gave Ctrl-Z to the whole pipeline only if it saw the key.
+        group = os.getpgrp() if self.keys is not None else None
+        self.give_keys_back()
+        handler = signal.signal(signal.SIGTSTP, signal.SIG_DFL)
+        if group:
+            os.killpg(group, signal.SIGTSTP)
+        else:
+            os.kill(os.getpid(), signal.SIGTSTP)
+        signal.signal(signal.SIGTSTP, handler)
+        self.next_look = time.monotonic()
+        os.kill(session, signal.SIGCONT)
+
+    def run(self, session):
+        """Copy until the process SESSION ends, and return its exit status."""
+        reader, writer = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
+        signal.set_wakeup_fd(writer, warn_on_full_buffer=False)
+        signal.signal(signal.SIGCHLD, lambda *_: None)
+        signal.signal(signal.SIGWINCH, self.copy_size)
+        for signum in (signal.SIGINT, signal.SIGQUIT, signal.SIGTSTP):
+            signal.signal(signum, self.pass_signal)
+        while True:
+            ended, status = os.waitpid(session, os.WNOHANG | os.WUNTRACED)
+            if ended and os.WIFSTOPPED(status):
+                self.stop(session)
+            elif ended:
+                self.show_rest()
+                return os.waitstatus_to_exitcode(status)
+            if self.keys is None and time.monotonic() >= self.next_look:
+                self.take_keys()
+            sources, timeout = [reader, self.leader], None
+            if self.keys is None:
+                timeout = max(0, self.next_look - time.monotonic())
+            elif len(self.pending) < self.CHUNK:
+                sources.append(self.keys)
+            ready, writable, _ = select.select(sources, [self.leader] if self.pending else [], [],
+                                               timeout)
+            if reader in ready:
+                os.read(reader, self.CHUNK)
+            if self.leader in ready:
+                self.show_output()
+            if self.keys in ready:
+                self.read_keys()
+            if writable:
+                self.write_pending()
+
+
+def lead_session(command, carried, relay):
+    """Run the sandbox on its own terminal, in a new session. Never returns."""
+    status = 1
+    try:
+        die_with_parent()
+        os.close(relay.leader)
+        os.setsid()
+        fcntl.ioctl(relay.follower, termios.TIOCSCTTY, 0)
+        for number in range(3):
+            if os.isatty(number):
+                os.dup2(relay.follower, number)
+        status = run_and_wait(command, carried, relay.follower)
+    except SystemExit as stop:
+        status = stop.code
+    except KeyboardInterrupt:
+        status = 128 + signal.SIGINT
+    except Exception:
+        traceback.print_exc()
+    finally:
+        os._exit(status)
+
+
+def run_sandbox(command, carried):
+    """Run the sandbox, on a terminal of its own when the caller has one."""
+    path = caller_terminal()
+    if path is None:
+        return run_and_wait(command, carried)
+    end_on_sigterm()
+    relay = TerminalRelay(path)
+    session = os.fork()
+    if session == 0:
+        lead_session(command, carried, relay)
+    os.close(relay.follower)
+    try:
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})
+        return relay.run(session)
+    except BaseException:
+        with contextlib.suppress(ProcessLookupError, ChildProcessError):
+            os.kill(session, signal.SIGTERM)
+            os.kill(session, signal.SIGCONT)
+            os.waitpid(session, 0)
+        raise
+    finally:
+        relay.give_keys_back()
 
 
 def run_and_lock(command, carried, homes, username, held):
@@ -1662,18 +2013,6 @@ def sysctl_row(name, value, namespaces_work):
     return FAIL, f"{value}: {meaning}", f"sudo sysctl -w {name}={allowing}"
 
 
-def tiocsti_row(value, filtered):
-    """The state of TIOCSTI. Before Linux 6.2 the sysctl is absent, and the
-    kernel always allows it."""
-    shown = value or "absent"
-    if filtered:
-        return OK, f"{shown}, and the seccomp filter of corral refuses TIOCSTI"
-    if value == "0":
-        return OK, value
-    return WARN, (f"{shown}, and corral has no seccomp filter for this machine: the sandbox "
-                  f"can type into the shell that started it")
-
-
 def tool_version(tool):
     output = subprocess.run([tool, "--version"], capture_output=True, text=True).stdout
     return output.partition("\n")[0]
@@ -1717,9 +2056,6 @@ def check_host(rest):
         rows.append((name, state, detail))
         if remedy:
             remedies.append(remedy)
-    state, detail = tiocsti_row(read_sysctl("dev.tty.legacy_tiocsti"),
-                                tty_filter(platform.machine()) is not None)
-    rows.append(("dev.tty.legacy_tiocsti", state, detail))
     if not shutil.which("pasta"):
         rows.append(("pasta", WARN, "not on PATH; the 'private' network mode needs it, "
                                     "from the passt package"))
