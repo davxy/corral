@@ -21,6 +21,7 @@ import stat
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 import tomllib
 from datetime import datetime
@@ -374,14 +375,55 @@ def guard_bwrap_overlay(mounts):
         raise SystemExit("':tmp' needs bwrap 0.11.0 or newer; this one has no --tmp-overlay.")
 
 
+def printable(text):
+    """TEXT for the terminal, with an escape such as '\\x1b' for each character
+    that does not print. A repository chooses the names of its directories."""
+    return "".join(character if character.isprintable() or character in "\n\t"
+                   else ascii(character)[1:-1] for character in text)
+
+
 def generated_dir(homes, username):
     # A leading dot is not a legal username, so this cannot collide with one.
     return homes / ".corral" / username
 
 
+def make_generated_dir(homes, username):
+    """A sandbox that can write to the homes root can leave a link here, and
+    corral would write to the directory behind it."""
+    directory = generated_dir(homes, username)
+    for path in (directory.parent, directory):
+        if path.is_symlink():
+            raise SystemExit(f"refusing to write to '{path}': it is a symbolic link")
+    directory.mkdir(parents=True, exist_ok=True)
+    return directory
+
+
+def write_generated(path, content):
+    """Put a new file in the place of PATH, which does not follow a link there."""
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as file:
+        file.write(content)
+        os.fchmod(file.fileno(), 0o644)
+    os.replace(file.name, path)
+
+
 def cipher_dir(homes, username):
     """Where the blocks of an encrypted home rest, next to its mount point."""
     return homes / f".{username}.cryfs"
+
+
+def encrypted_mark(homes, username):
+    """A file that 'encrypt' and each start of an encrypted home leave."""
+    return generated_dir(homes, username) / "encrypted"
+
+
+def is_encrypted(homes, username):
+    """Whether the home has a cipher directory. One that lost it would start as
+    a plain home, and the sandbox would write in clear."""
+    cipher, mark = cipher_dir(homes, username), encrypted_mark(homes, username)
+    if not cipher.is_dir() and mark.exists():
+        raise SystemExit(f"the home of '{username}' is encrypted, but '{cipher}' is gone.\n"
+                         f"Put it back, or delete '{mark}' to use the home as a plain one.")
+    return cipher.is_dir()
 
 
 def staging_dir(homes, username):
@@ -409,9 +451,8 @@ def lock_home(homes, username, operation, wait=True):
     encrypted home, makes it, takes hold of it or ends it. A lock on a directory
     fails on NFS, which wants a file that is open for writing.
     """
-    directory = generated_dir(homes, username)
-    directory.mkdir(parents=True, exist_ok=True)
-    lock = os.open(directory / "home.lock", os.O_RDWR | os.O_CREAT, 0o600)
+    path = make_generated_dir(homes, username) / "home.lock"
+    lock = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     try:
         fcntl.flock(lock, operation | fcntl.LOCK_NB)
     except BlockingIOError:
@@ -428,13 +469,18 @@ def mounted(path):
     return any(point == path for _, _, point in mount_table())
 
 
-def process_with(*arguments):
-    """The command line of a process on the host that has ARGUMENTS in a row,
-    or None."""
+def process_with(program, *arguments):
+    """The command line of a process of the caller that runs PROGRAM and has
+    ARGUMENTS in a row, or None. Another user of the host can start a process
+    with any name and arguments."""
     wanted = list(arguments)
+    real_uid = f"\nUid:\t{os.getuid()}\t"
     for cmdline in Path("/proc").glob("[0-9]*/cmdline"):
         try:
             argv = cmdline.read_bytes().decode(errors="replace").split("\0")
+            if (Path(argv[0]).name != program
+                    or real_uid not in cmdline.with_name("status").read_text(errors="replace")):
+                continue
         except OSError:
             continue
         for index in range(len(argv)):
@@ -540,12 +586,13 @@ def prepare_home(homes, username, config, dry_run):
         print(f"Created '{home}'.", file=sys.stderr)
     make_private(home)
     held = None
-    if cipher.is_dir():
+    if is_encrypted(homes, username):
         os.close(lock)
         make_private(cipher)
         if dry_run:
             print(shlex.join(cryfs_command(cipher, home)))
             return None
+        write_generated(encrypted_mark(homes, username), b"")
         held = unlock_home(homes, username, config)
     seed_home(home)
     return held
@@ -665,7 +712,7 @@ def generated_etc(directory, username, guest_home, shell):
     written = {}
     for guest, content in files.items():
         path = directory / Path(guest).name
-        path.write_bytes(content)
+        write_generated(path, content)
         written[guest] = path
     return written
 
@@ -1032,8 +1079,7 @@ def build_command(sources, project, args, username):
 
     homes = Path(setting(sources, "homes")[1]).expanduser()
     home = homes / username
-    generated = generated_dir(homes, username)
-    generated.mkdir(parents=True, exist_ok=True)
+    generated = make_generated_dir(homes, username)
 
     # A hidden directory, '/home' included, is replaced wholesale, which means
     # every later bind under it has to come after this one.
@@ -1112,13 +1158,13 @@ def build_command(sources, project, args, username):
         # On the link target, because bwrap cannot mount on a link, and
         # /etc/resolv.conf is one under systemd-resolved.
         resolv_path = generated / "resolv.conf"
-        resolv_path.write_text(resolv)
+        write_generated(resolv_path, resolv.encode())
         command += ["--ro-bind", str(resolv_path), str(Path("/etc/resolv.conf").resolve())]
 
     seccomp = tty_filter(platform.machine())
     if seccomp:
         seccomp_path = generated / "seccomp.bpf"
-        seccomp_path.write_bytes(seccomp)
+        write_generated(seccomp_path, seccomp)
 
     for hidden in hidden_files:
         for target in hide_targets(hidden, layers):
@@ -1520,7 +1566,7 @@ def remove_home(rest):
     if not home.is_dir():
         raise SystemExit(f"there is no '{username}' sandbox under '{homes}'")
     lock_home(homes, username, fcntl.LOCK_EX, wait=False)
-    if process_with("--bind", str(home)):
+    if process_with("bwrap", "--bind", str(home)):
         raise SystemExit(f"a sandbox of '{username}' runs; exit it first.")
     usage = disk_usage(cipher if cipher.is_dir() else home)
     if not ask_confirmation(f"Remove '{home}' ({format_size(usage)})?"):
@@ -1552,7 +1598,7 @@ def encrypt_home(rest):
     if staging.exists():
         raise SystemExit(f"'{staging}' is left from an attempt that was killed.\n"
                          f"Unmount it if it is mounted, remove it and '{cipher}', then try again.")
-    if cipher.is_dir():
+    if is_encrypted(homes, username):
         print(f"The home of '{username}' is already encrypted.")
         return
     if home.is_symlink():
@@ -1561,7 +1607,7 @@ def encrypt_home(rest):
         raise SystemExit(f"refusing to encrypt '{home}': something is mounted on it")
     if not shutil.which("cryfs"):
         raise SystemExit("encrypting a home needs 'cryfs'; is the cryfs package installed?")
-    if process_with("--bind", str(home)):
+    if process_with("bwrap", "--bind", str(home)):
         raise SystemExit(f"a sandbox of '{username}' runs; exit it first.")
     try:
         needed = encrypted_size(home) if home.is_dir() else 0
@@ -1584,6 +1630,7 @@ def encrypt_home(rest):
         shutil.rmtree(staging, ignore_errors=True)
         raise
     staging.rmdir()
+    write_generated(encrypted_mark(homes, username), b"")
     delete_tree(home)
     home.mkdir(mode=0o700)
     print(f"Encrypted '{home}' into '{cipher}'.")
@@ -2074,8 +2121,8 @@ def main():
     if flags:
         print(f"{PROJECT_FILE}: {shlex.join(flags)}", file=sys.stderr)
     if args.dry_run:
-        print(shlex.join(["env", *(f"{name}={value}" for name, value in carried.items()),
-                          *command]))
+        print(printable(shlex.join(["env", *(f"{name}={value}" for name, value in carried.items()),
+                                    *command])))
         return
     tinted = background is not None and sys.stderr.isatty()
     if tinted:
@@ -2094,3 +2141,5 @@ if __name__ == "__main__":
         main()
     except (EOFError, KeyboardInterrupt):
         raise SystemExit("\nAborted.")
+    except SystemExit as stop:
+        raise SystemExit(printable(stop.code) if isinstance(stop.code, str) else stop.code)

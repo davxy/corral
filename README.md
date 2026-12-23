@@ -253,6 +253,10 @@ sandbox, and a second mount of the cipher directory would corrupt it. corral
 refuses to start the user until that process is gone. A killed corral leaves
 the home unlocked until the next sandbox of the user exits.
 
+corral also refuses to start the user when the cipher directory is gone,
+because the sandbox would write in clear. If you decrypted the home by hand,
+delete `<homes>/.corral/NAME/encrypted`.
+
 `--dry-run` prints the cryfs command before the bwrap command and mounts
 nothing. A home that you mounted by hand is used as is.
 

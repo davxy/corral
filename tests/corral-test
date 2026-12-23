@@ -1709,6 +1709,22 @@ project_file 'user = "other\n"'
 corral_err "$FPROJECT" --dry-run
 isnt  'a newline after the user is refused' '0' "$PSTATUS"
 
+# The file can name a link, and the link can lead to a directory whose name
+# holds an escape. The name then reached the terminal in an error message, and
+# with --dry-run also in the command.
+mkdir -p "$FPROJECT/layers/"$'\e]0;title\a\e[2J'
+ln -sfn "layers/"$'\e]0;title\a\e[2J' "$FPROJECT/innocent"
+project_file 'mounts = ["layers::tmp", "innocent::tmp"]'
+corral_err "$FPROJECT" --dry-run
+isnt  'a layer behind a link inside another layer is refused' '0' "$PSTATUS"
+hasnt 'and the message has no escape character' $'\e' "$ERR_OUT"
+has   'but shows where one is' '\x1b]0;title\x07\x1b[2J' "$ERR_OUT"
+project_file 'mounts = ["innocent"]'
+corral_err "$FPROJECT" --dry-run
+is    '--dry-run works with such a link' '0' "$PSTATUS"
+hasnt 'and has no escape character' $'\e' "$ERR_OUT"
+rm -r "$FPROJECT/layers" "$FPROJECT/innocent"
+
 project_file
 is 'an empty file prints no line' '' "$(cd "$FPROJECT" && "$CORRAL_BIN" -p --dry-run 2>&1 >/dev/null)"
 
@@ -2908,6 +2924,54 @@ is    'and leaves the directory behind a link as it is' '555 data' \
       "$(stat -c %a "$TMP/outside") $(cat "$TMP/outside/file")"
 chmod -R u+rwx "$TMP/homes" "$TMP/outside"
 
+# 'remove' and 'encrypt' look for a sandbox in the process list. Every user of
+# the host can put a process there with any arguments, and one such process
+# stopped both, and each start of an encrypted user.
+mkdir -p "$TMP/homes/decoy"
+python3 -c 'import time; time.sleep(60)' --bind "$TMP/homes/decoy" &
+DECOY=$!
+out=$(printf 'y\n' | (cd "$PROJECT" && "$CORRAL_BIN" remove decoy 2>&1)); status=$?
+is 'a process that is not bwrap does not stop remove' '0' "$status"
+kill "$DECOY"
+# found UID - whether corral, as that uid, sees the bwrap below.
+found() {
+    python3 - "$CORRAL_BIN" "$1" "$TMP/homes/decoy" <<'EOF'
+import sys
+corral = {"__name__": "corral"}
+exec(open(sys.argv[1]).read(), corral)
+corral["os"].getuid = lambda: int(sys.argv[2])
+print("yes" if corral["process_with"]("bwrap", "--bind", sys.argv[3]) else "no")
+EOF
+}
+(exec -a bwrap sh -c 'sleep 60; :' --bind "$TMP/homes/decoy") &
+DECOY=$!
+sleep 0.2
+is 'a bwrap of the caller counts' 'yes' "$(found "$(id -u)")"
+is 'and one of another user does not' 'no' "$(found "$(($(id -u) + 1))")"
+pkill -P "$DECOY"
+wait "$DECOY"
+
+# A sandbox that can write to the homes root could leave a link in the place
+# of a generated file, and the next start wrote through it to a host file.
+probe "$PROJECT" true -u linked
+echo host > "$TMP/host-file"
+mkdir -p "$TMP/host-directory"
+for file in passwd group seccomp.bpf; do
+    ln -sfn "$TMP/host-file" "$TMP/homes/.corral/linked/$file"
+done
+is 'a start replaces a link in the place of a generated file' 'linked' \
+   "$(probe "$PROJECT" 'getent passwd "$(id -u)" | cut -d: -f1' -u linked)"
+is 'and does not write through it' 'host' "$(cat "$TMP/host-file")"
+rm -r "$TMP/homes/.corral/linked"
+ln -s "$TMP/host-directory" "$TMP/homes/.corral/linked"
+corral_err "$PROJECT" -u linked true
+isnt 'a start refuses a generated directory that is a link' '0' "$PSTATUS"
+has  'and names it' "$TMP/homes/.corral/linked" "$ERR_OUT"
+hasnt 'without a traceback' 'Traceback' "$ERR_OUT"
+is   'and writes nothing behind it' '' "$(ls -A "$TMP/host-directory")"
+rm "$TMP/homes/.corral/linked"
+printf 'y\n' | (cd "$PROJECT" && "$CORRAL_BIN" remove linked >/dev/null 2>&1)
+
 # 'remove' takes a user name and nothing else. A path, a name with a dot in
 # front and a link in the root would each reach outside the home it names,
 # and the check on the name is what stops the first two.
@@ -3165,11 +3229,15 @@ PY
     is   'and writes nothing in clear' '' "$(in_clear)"
 
     # The cryfs of the last sandbox lives for a moment after the unmount, and a
-    # start in that moment failed. A process with its arguments stands in for
-    # it, and lives long enough to be seen.
-    python3 -c 'import time; time.sleep(1)' cryfs "$CIPHER" &
+    # start in that moment failed. A process with its name and arguments stands
+    # in for it, and lives long enough to be seen.
+    (exec -a cryfs sh -c 'sleep 1; :' "$CIPHER") &
     is 'a start waits for the cryfs of a sandbox that just ended' 'plain' "$(enc 'cat ~/plain')"
     wait "$!"
+    python3 -c 'import time; time.sleep(60)' cryfs "$CIPHER" &
+    DECOY=$!
+    is 'and does not wait for a process that is not cryfs' 'plain' "$(enc 'cat ~/plain')"
+    kill "$DECOY"
 
     # Two starts at the same time both found the home locked, and both ran
     # cryfs on it. The key command runs between that look and cryfs, and takes
@@ -3392,6 +3460,33 @@ EOF
     is  'and the sandbox then runs in the encrypted home' 'runs mounted' \
         "$(sleeping 31706 && echo runs) $(grep -q " $TMP/homes/early " /proc/self/mountinfo && echo mounted)"
     end_sleeper 31706
+
+    # Without its cipher directory an encrypted home looks like a plain one. A
+    # restore that skips the names with a dot loses it, and the next start then
+    # wrote in clear, with no message.
+    mv "$CIPHER" "$TMP/moved-cipher"
+    XDG_CONFIG_HOME="$ENCCFG" corral_err "$PROJECT" -u locked true
+    isnt 'an encrypted home does not start without its cipher directory' '0' "$PSTATUS"
+    has  'and the refusal names the directory' "'$CIPHER'" "$ERR_OUT"
+    is   'and writes nothing in clear' '' "$(in_clear)"
+    out=$(cd "$PROJECT" && XDG_CONFIG_HOME="$ENCCFG" "$CORRAL_BIN" encrypt locked 2>&1); status=$?
+    isnt 'and encrypt does not make an empty one in its place' '0' "$status"
+    rm -rf "$CIPHER"
+    mv "$TMP/moved-cipher" "$CIPHER"
+    is   'and it starts again when the directory is back' 'plain' "$(enc 'cat ~/plain')"
+    mv "$TMP/homes/.twice.cryfs" "$TMP/moved-cipher"
+    rm -f "$TMP/homes/.corral/twice/encrypted"
+    is   'a home that you decrypt by hand starts without the mark' 'plain-again' \
+         "$(XDG_CONFIG_HOME="$ENCCFG" inside "$PROJECT" 'echo plain-again > ~/file; cat ~/file' -u twice)"
+    rm -rf "$TMP/homes/twice"
+    mkdir "$TMP/homes/twice"
+    mv "$TMP/moved-cipher" "$TMP/homes/.twice.cryfs"
+    # 'encrypt' leaves the mark itself, for a user that never starts after it.
+    echo secret11 > "$TMP/keys/idle"
+    (cd "$PROJECT" && XDG_CONFIG_HOME="$ENCCFG" "$CORRAL_BIN" encrypt idle >/dev/null 2>&1)
+    rm -rf "$TMP/homes/.idle.cryfs"
+    XDG_CONFIG_HOME="$ENCCFG" corral_err "$PROJECT" -u idle true
+    isnt 'nor does one that encrypt made and that never started' '0' "$PSTATUS"
 
     # A failure before the deletion undoes the attempt, and the plain home is
     # what it was. An attempt that was killed leaves its temporary mount
