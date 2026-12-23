@@ -239,11 +239,13 @@ passphrase is a lost home.
 
 cryfs cannot hold sockets, pipes, devices and hard links. `encrypt` leaves the
 first three out and says how many, and a hard link becomes a file of its own.
+It refuses a home with a file or a directory that it cannot read, and a home
+whose copy does not fit on the disk. A sparse file counts with its full size.
 
 `corral list` shows `locked` or `unlocked` in the STATE column, and the size
 of the cipher directory. `corral remove NAME` unmounts and deletes the cipher
 directory too. Both `encrypt` and `remove` refuse while a sandbox of the user
-runs.
+runs, and a start waits while one of them works.
 
 Do not run `cryfs-unmount` on a home while a sandbox uses it. It is a lazy
 unmount: the mount point goes, the cryfs process lives on through the

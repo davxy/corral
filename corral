@@ -17,6 +17,7 @@ import select
 import shlex
 import shutil
 import signal
+import stat
 import struct
 import subprocess
 import sys
@@ -79,6 +80,9 @@ VPN_HELPER = "--vpn-helper"
 # prefix of the variables that it gives to bwrap; see bwrap_helper.
 BWRAP_HELPER = "--bwrap-helper"
 SANDBOX_ENV_PREFIX = "CORRAL_SANDBOX_"
+
+# cryfs stores each file, directory and link in blocks of this size.
+CRYFS_BLOCK = 16 * 1024
 
 # cryfs takes the passphrase on stdin and asks nothing else, and it does not
 # call home to look for a newer version.
@@ -397,18 +401,27 @@ def make_private(directory):
                   file=sys.stderr)
 
 
-@contextlib.contextmanager
-def mount_lock(homes, username):
-    """One corral at a time looks for the mount of an encrypted home, makes it,
-    takes hold of it or ends it. A lock on the cipher directory itself fails on
-    NFS, which wants a file that is open for writing."""
-    path = generated_dir(homes, username) / "mount.lock"
-    lock = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+def lock_home(homes, username, operation, wait=True):
+    """Lock the home of USERNAME, and return the descriptor that keeps the lock.
+
+    A sandbox with a plain home shares the lock until it ends. 'encrypt' and
+    'remove' need it alone. So does each corral that looks for the mount of an
+    encrypted home, makes it, takes hold of it or ends it. A lock on a directory
+    fails on NFS, which wants a file that is open for writing.
+    """
+    directory = generated_dir(homes, username)
+    directory.mkdir(parents=True, exist_ok=True)
+    lock = os.open(directory / "home.lock", os.O_RDWR | os.O_CREAT, 0o600)
     try:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        yield
-    finally:
-        os.close(lock)
+        fcntl.flock(lock, operation | fcntl.LOCK_NB)
+    except BlockingIOError:
+        if not wait:
+            raise SystemExit(f"a sandbox of '{username}' runs, or another corral works on its "
+                             f"home; exit it first.")
+        print(f"Waiting for another corral that works on the home of '{username}'.",
+              file=sys.stderr)
+        fcntl.flock(lock, operation)
+    return lock
 
 
 def mounted(path):
@@ -501,7 +514,7 @@ def unlock_home(homes, username, config):
     """The encrypted home, mounted unless it is already. Returns a descriptor
     that keeps it mounted; see run_and_lock."""
     home = homes / username
-    with mount_lock(homes, username):
+    with os.fdopen(lock_home(homes, username, fcntl.LOCK_EX)):
         if not mounted(home):
             mount_home(homes, username, config)
         held = os.open(home, os.O_RDONLY | os.O_DIRECTORY)
@@ -513,19 +526,22 @@ def unlock_home(homes, username, config):
 
 def prepare_home(homes, username, config, dry_run):
     """Create the home, unlock it when it is encrypted, and seed it. Returns the
-    descriptor of unlock_home, or None for a plain home.
+    descriptor of unlock_home, or None for a plain home, whose lock stays until
+    corral ends.
 
     A dry run mounts nothing, and the seed would then land on the bare mount
     point, which cryfs refuses as not empty from there on.
     """
     home = homes / username
     cipher = cipher_dir(homes, username)
+    lock = lock_home(homes, username, fcntl.LOCK_SH)
     if not home.is_dir():
         home.mkdir(parents=True)
         print(f"Created '{home}'.", file=sys.stderr)
     make_private(home)
     held = None
     if cipher.is_dir():
+        os.close(lock)
         make_private(cipher)
         if dry_run:
             print(shlex.join(cryfs_command(cipher, home)))
@@ -536,19 +552,37 @@ def prepare_home(homes, username, config, dry_run):
 
 
 def tree_entries(root):
-    """Every path under ROOT with its kind, links not followed."""
-    for directory, subdirectories, files in os.walk(root):
+    """Every path under ROOT with its kind, links not followed. A path that
+    cannot be read is an error, or 'encrypt' would delete what it did not copy."""
+    def fail(error):
+        raise error
+
+    kinds = {stat.S_IFLNK: "link", stat.S_IFDIR: "dir", stat.S_IFREG: "file"}
+    for directory, subdirectories, files in os.walk(root, onerror=fail):
         for name in subdirectories + files:
             path = Path(directory, name)
-            if path.is_symlink():
-                kind = "link"
-            elif path.is_dir():
-                kind = "dir"
-            elif path.is_file():
-                kind = "file"
-            else:
-                kind = "special"
-            yield path.relative_to(root), kind
+            yield path.relative_to(root), kinds.get(stat.S_IFMT(path.lstat().st_mode), "special")
+
+
+def delete_tree(root):
+    """Delete ROOT, a home that a sandbox wrote. rmtree cannot empty a directory
+    that is closed or read-only, and Go makes its module cache read-only."""
+    def open_up(directory):
+        if directory.stat().st_mode & stat.S_IRWXU != stat.S_IRWXU:
+            directory.chmod(0o700)
+
+    open_up(root)
+    for relative, kind in tree_entries(root):
+        if kind == "dir":
+            open_up(root / relative)
+    shutil.rmtree(root)
+
+
+def encrypted_size(home):
+    """About what HOME takes under cryfs, which writes the holes of a sparse file
+    and makes a file of each hard link."""
+    return sum(CRYFS_BLOCK + (home / relative).lstat().st_size
+               for relative, kind in tree_entries(home) if kind != "special")
 
 
 def copy_tree(source, target):
@@ -1405,7 +1439,7 @@ def run_and_lock(command, carried, homes, username, held):
     try:
         return run_sandbox(command, carried)
     finally:
-        with mount_lock(homes, username):
+        with os.fdopen(lock_home(homes, username, fcntl.LOCK_EX)):
             os.close(held)
             subprocess.run(["fusermount", "-u", str(homes / username)], capture_output=True)
 
@@ -1485,6 +1519,7 @@ def remove_home(rest):
         raise SystemExit(f"refusing to remove '{home}': it is a symbolic link")
     if not home.is_dir():
         raise SystemExit(f"there is no '{username}' sandbox under '{homes}'")
+    lock_home(homes, username, fcntl.LOCK_EX, wait=False)
     if process_with("--bind", str(home)):
         raise SystemExit(f"a sandbox of '{username}' runs; exit it first.")
     usage = disk_usage(cipher if cipher.is_dir() else home)
@@ -1492,7 +1527,7 @@ def remove_home(rest):
         raise SystemExit("Aborted.")
     if mounted(home):
         unmount(home)
-    shutil.rmtree(home)
+    delete_tree(home)
     if cipher.is_dir():
         shutil.rmtree(cipher)
     generated = generated_dir(homes, username)
@@ -1513,6 +1548,7 @@ def encrypt_home(rest):
     home = homes / username
     cipher = cipher_dir(homes, username)
     staging = staging_dir(homes, username)
+    lock_home(homes, username, fcntl.LOCK_EX, wait=False)
     if staging.exists():
         raise SystemExit(f"'{staging}' is left from an attempt that was killed.\n"
                          f"Unmount it if it is mounted, remove it and '{cipher}', then try again.")
@@ -1527,6 +1563,15 @@ def encrypt_home(rest):
         raise SystemExit("encrypting a home needs 'cryfs'; is the cryfs package installed?")
     if process_with("--bind", str(home)):
         raise SystemExit(f"a sandbox of '{username}' runs; exit it first.")
+    try:
+        needed = encrypted_size(home) if home.is_dir() else 0
+    except OSError as error:
+        raise SystemExit(f"cannot encrypt '{home}': {error}")
+    free = shutil.disk_usage(homes).free
+    if needed > free:
+        raise SystemExit(f"cannot encrypt '{home}': the copy needs {format_size(needed)}, and "
+                         f"'{homes}' has {format_size(free)} free.\n"
+                         f"A sparse file and each hard link count with their full size.")
     passphrase = new_passphrase(config, username)
     home.mkdir(parents=True, exist_ok=True)
     cipher.mkdir(mode=0o700)
@@ -1539,7 +1584,7 @@ def encrypt_home(rest):
         shutil.rmtree(staging, ignore_errors=True)
         raise
     staging.rmdir()
-    shutil.rmtree(home)
+    delete_tree(home)
     home.mkdir(mode=0o700)
     print(f"Encrypted '{home}' into '{cipher}'.")
     if skipped:

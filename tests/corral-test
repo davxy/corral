@@ -2851,6 +2851,63 @@ has 'an empty root says so' 'No sandbox homes' \
 corral_err "$PROJECT" list extra
 isnt 'list takes no argument' '0' "$PSTATUS"
 
+# Some faults need another corral at one exact moment of a start, and a sleep
+# in the test cannot hit it. paused-start.py runs corral and stops after one
+# step, until the file 'go' is there.
+cat > "$TMP/paused-start.py" <<'EOF'
+import os, sys, time
+script, step, paused, go = sys.argv[1:5]
+del sys.argv[1:5]
+corral = {"__name__": "corral", "__file__": script}
+exec(open(script).read(), corral)
+real_step = corral[step]
+def step_and_pause(*args):
+    result = real_step(*args)
+    open(paused, "w").close()
+    while not os.path.exists(go):
+        time.sleep(0.02)
+    return result
+corral[step] = step_and_pause
+corral["main"]()
+EOF
+# paused_start STEP [corral args...] - a start in the background that stops
+# after STEP, with its pid in PAUSED and its output in $TMP/paused-out.
+paused_start() {
+    rm -f "$TMP/paused" "$TMP/go"
+    (cd "$PROJECT" && exec python3 -B "$TMP/paused-start.py" "$CORRAL_BIN" "$1" \
+        "$TMP/paused" "$TMP/go" "${@:2}") > "$TMP/paused-out" 2>&1 &
+    PAUSED=$!
+    for _ in $(seq 50); do [ -e "$TMP/paused" ] && break; sleep 0.1; done
+}
+
+# 'remove' looks for the bwrap of a running sandbox. A sandbox that is about to
+# start has none yet, and lost its home.
+paused_start seed_home -u starting sh -c 'echo ran > ~/ran'
+out=$(printf 'y\n' | (cd "$PROJECT" && "$CORRAL_BIN" remove starting 2>&1)); status=$?
+isnt 'remove refuses while a sandbox of the user starts' '0' "$status"
+has  'and says so' 'runs' "$out"
+touch "$TMP/go"
+wait "$PAUSED"
+is   'and that sandbox has its home' 'ran' "$(cat "$TMP/homes/starting/ran")"
+printf 'y\n' | (cd "$PROJECT" && "$CORRAL_BIN" remove starting >/dev/null 2>&1); status=$?
+is   'and remove works when it has ended' '0' "$status"
+
+# Go makes the directories of its module cache read-only, and a sandbox can
+# close a directory or its whole home. Each stopped 'remove' halfway. The
+# directory behind a link is not part of the home.
+mkdir -p "$TMP/homes/shut/cache/pkg" "$TMP/homes/shut/closed/in" "$TMP/outside"
+echo data | tee "$TMP/homes/shut/cache/pkg/file" "$TMP/homes/shut/closed/in/file" > "$TMP/outside/file"
+ln -s "$TMP/outside" "$TMP/homes/shut/link"
+chmod 555 "$TMP/homes/shut/cache/pkg" "$TMP/outside"
+chmod 000 "$TMP/homes/shut/closed" "$TMP/homes/shut"
+out=$(printf 'y\n' | (cd "$PROJECT" && "$CORRAL_BIN" remove shut 2>&1)); status=$?
+is    'remove deletes a home with read-only and closed directories' '0 gone' \
+      "$status $([ -e "$TMP/homes/shut" ] && echo there || echo gone)"
+hasnt 'without a traceback' 'Traceback' "$out"
+is    'and leaves the directory behind a link as it is' '555 data' \
+      "$(stat -c %a "$TMP/outside") $(cat "$TMP/outside/file")"
+chmod -R u+rwx "$TMP/homes" "$TMP/outside"
+
 # 'remove' takes a user name and nothing else. A path, a name with a dot in
 # front and a link in the root would each reach outside the home it names,
 # and the check on the name is what stops the first two.
@@ -3073,39 +3130,16 @@ PY
 
     # A start that finds the home mounted by another sandbox has to keep it
     # mounted. The other one can exit right after that look, and the sandbox
-    # then wrote to the directory under the mount point, in clear. A sleep in
-    # the test cannot hit this moment, so paused-start.py runs corral and stops
-    # after one step, until the file 'go' is there.
-    cat > "$TMP/paused-start.py" <<'EOF'
-import os, sys, time
-script, step, paused, go = sys.argv[1:5]
-del sys.argv[1:5]
-corral = {"__name__": "corral", "__file__": script}
-exec(open(script).read(), corral)
-real_step = corral[step]
-def step_and_pause(*args):
-    result = real_step(*args)
-    open(paused, "w").close()
-    while not os.path.exists(go):
-        time.sleep(0.02)
-    return result
-corral[step] = step_and_pause
-corral["main"]()
-EOF
-    # paused_start STEP - a start of 'locked' that stops after STEP.
-    paused_start() {
-        rm -f "$TMP/paused" "$TMP/go"
-        (cd "$PROJECT" && XDG_CONFIG_HOME="$ENCCFG" exec python3 -B "$TMP/paused-start.py" \
-            "$CORRAL_BIN" "$1" "$TMP/paused" "$TMP/go" -u locked \
-            sh -c 'cat ~/plain; echo late > ~/late') > "$TMP/paused-out" 2>&1 &
-        PAUSED=$!
-        for _ in $(seq 50); do [ -e "$TMP/paused" ] && break; sleep 0.1; done
+    # then wrote to the directory under the mount point, in clear.
+    # paused_locked STEP - a start of 'locked' that stops after STEP.
+    paused_locked() {
+        XDG_CONFIG_HOME="$ENCCFG" paused_start "$1" -u locked sh -c 'cat ~/plain; echo late > ~/late'
     }
     # in_clear - what the start left under the mount point, which it empties.
     in_clear() { [ "$(state)" = locked ] && find "$LOCKED" -mindepth 1 -printf '%f\n' -delete; }
     for step in mounted seed_home; do
         if sleeper 31705 -u locked; then
-            paused_start "$step"
+            paused_locked "$step"
             kill "$(pgrep -f '^sleep 31705$')"
             sleep 0.5
             touch "$TMP/go"
@@ -3122,7 +3156,7 @@ EOF
     # No lock stops an unmount by hand, so the start has to see it.
     printf 'secret\n' | CRYFS_FRONTEND=noninteractive CRYFS_NO_UPDATE_CHECK=true \
         cryfs "$CIPHER" "$LOCKED" >/dev/null 2>&1
-    paused_start mounted
+    paused_locked mounted
     fusermount -u "$LOCKED"
     touch "$TMP/go"
     wait "$PAUSED"
@@ -3226,8 +3260,8 @@ EOF
     out=$(printf 'one\ntwo\n' | typed encrypt typed); status=$?
     isnt 'encrypt refuses passphrases that differ' '0' "$status"
     has  'and says so' 'differ' "$out"
-    is   'and makes no cipher directory' 'gone' \
-         "$([ -e "$TMP/homes/.typed.cryfs" ] && echo there || echo gone)"
+    is   'and makes no cipher directory and no home' 'gone' \
+         "$([ -e "$TMP/homes/.typed.cryfs" ] || [ -e "$TMP/homes/typed" ] && echo there || echo gone)"
     out=$(printf '\n\n' | typed encrypt typed); status=$?
     isnt 'encrypt refuses an empty passphrase' '0' "$status"
     has  'and says so' 'empty' "$out"
@@ -3253,6 +3287,111 @@ EOF
     else
         bad 'encrypt refuses while a sandbox of the user runs' 'the sandbox never started'
     fi
+
+    # Go makes the directories of its module cache read-only. encrypt made the
+    # cipher directory and then could not delete the plain home, and each later
+    # start of the user failed.
+    mkdir -p "$TMP/homes/gomod/cache/pkg"
+    for number in $(seq 300); do echo "$number" > "$TMP/homes/gomod/cache/pkg/$number"; done
+    truncate -s 3M "$TMP/homes/gomod/sparse"
+    chmod 555 "$TMP/homes/gomod/cache/pkg"
+    echo secret7 > "$TMP/keys/gomod"
+    expected_size=$(python3 - "$CORRAL_BIN" "$TMP/homes/gomod" 2>/dev/null <<'EOF'
+import sys
+from pathlib import Path
+corral = {"__name__": "corral"}
+exec(open(sys.argv[1]).read(), corral)
+print(corral["encrypted_size"](Path(sys.argv[2])))
+EOF
+    )
+    out=$(cd "$PROJECT" && XDG_CONFIG_HOME="$ENCCFG" "$CORRAL_BIN" encrypt gomod 2>&1); status=$?
+    is 'encrypt works on a home with a read-only directory' '0' "$status"
+    chmod -R u+rwx "$TMP/homes/gomod"
+    is 'and leaves no plain file' '' "$(ls -A "$TMP/homes/gomod")"
+    is 'and the directory is inside, with its mode' '300 555' \
+       "$(XDG_CONFIG_HOME="$ENCCFG" inside "$PROJECT" 'cat ~/cache/pkg/300 | tr "\n" " "; stat -c %a ~/cache/pkg' -u gomod)"
+
+    # The copy can be much larger than the home: cryfs writes the holes of a
+    # sparse file, makes a file of each hard link, and takes a block of 16 KiB
+    # for the smallest file. So a small home could fill the disk of the host.
+    # The stand-in for cryfs mounts nothing, or this check would fill it too.
+    real_size=$(du -s -B1 "$TMP/homes/.gomod.cryfs" | cut -f1)
+    is 'encrypt knows the size of the copy to a tenth' 'close' \
+       "$([ $((${expected_size:-0} * 10)) -ge $((real_size * 9)) ] && \
+          [ $((${expected_size:-0} * 9)) -le $((real_size * 10)) ] && echo close ||
+          echo "expected ${expected_size:-nothing}, real $real_size")"
+    mkdir -p "$TMP/homes/sparse" "$TMP/no-cryfs"
+    truncate -s 8T "$TMP/homes/sparse/hole"
+    echo secret8 > "$TMP/keys/sparse"
+    printf '#!/bin/sh\ntouch "%s"\nexit 1\n' "$TMP/cryfs-ran" > "$TMP/no-cryfs/cryfs"
+    chmod +x "$TMP/no-cryfs/cryfs"
+    out=$(cd "$PROJECT" && PATH="$TMP/no-cryfs:$PATH" XDG_CONFIG_HOME="$ENCCFG" \
+          "$CORRAL_BIN" encrypt sparse 2>&1); status=$?
+    isnt 'encrypt refuses a home whose copy does not fit on the disk' '0' "$status"
+    has  'and gives the size of the copy' '8.0T' "$out"
+    is   'before it starts cryfs' 'no' "$([ -e "$TMP/cryfs-ran" ] && echo yes || echo no)"
+    is   'and the cipher directory is not there' 'gone' \
+         "$([ -e "$TMP/homes/.sparse.cryfs" ] && echo there || echo gone)"
+
+    # encrypt left out what is in a directory that it cannot read, said nothing
+    # or called it special files, and then deleted a part of the plain home.
+    # Without the x bit the names can be read, and nothing else.
+    for mode in 000 444; do
+        mkdir -p "$TMP/homes/closed$mode/dir"
+        echo kept > "$TMP/homes/closed$mode/dir/file"
+        echo kept > "$TMP/homes/closed$mode/other"
+        chmod "$mode" "$TMP/homes/closed$mode/dir"
+        echo secret9 > "$TMP/keys/closed$mode"
+        out=$(cd "$PROJECT" && XDG_CONFIG_HOME="$ENCCFG" "$CORRAL_BIN" encrypt "closed$mode" 2>&1); status=$?
+        isnt  "encrypt refuses a home with a directory of mode $mode" '0' "$status"
+        has   'and names the directory' "$TMP/homes/closed$mode/dir" "$out"
+        hasnt 'without a traceback' 'Traceback' "$out"
+        chmod 755 "$TMP/homes/closed$mode/dir"
+        is    'and the plain home is as it was' 'kept kept' \
+              "$(cat "$TMP/homes/closed$mode/dir/file" "$TMP/homes/closed$mode/other" | paste -sd ' ')"
+        is    'and no cipher directory is there' 'gone' \
+              "$([ -e "$TMP/homes/.closed$mode.cryfs" ] && echo there || echo gone)"
+    done
+
+    # A sandbox that writes to the home while encrypt copies it can put a link
+    # to a host file in the place of a file, and encrypt then copied the host
+    # file. So encrypt and a sandbox of the user never run at the same time:
+    # encrypt refuses while one starts, and a start waits while encrypt asks
+    # for the passphrase.
+    mkdir -p "$TMP/homes/begun" "$TMP/homes/early"
+    echo plain | tee "$TMP/homes/begun/plain" > "$TMP/homes/early/plain"
+    echo secret10 | tee "$TMP/keys/begun" > "$TMP/keys/early"
+    XDG_CONFIG_HOME="$ENCCFG" paused_start seed_home -u begun cat /home/begun/plain
+    out=$(cd "$PROJECT" && XDG_CONFIG_HOME="$ENCCFG" "$CORRAL_BIN" encrypt begun 2>&1); status=$?
+    isnt 'encrypt refuses while a sandbox of the user starts' '0' "$status"
+    has  'and says so' 'runs' "$out"
+    touch "$TMP/go"
+    wait "$PAUSED"
+    is   'and that sandbox has its home' 'plain' "$(cat "$TMP/paused-out")"
+    cat > "$TMP/waiting-key" <<EOF
+touch "$TMP/key-asked"
+while [ ! -e "$TMP/key-given" ]; do sleep 0.05; done
+cat "$TMP/keys/\$1"
+EOF
+    enc_config waiting-config "key_command = \"sh $TMP/waiting-key \$1\""
+    (cd "$PROJECT" && XDG_CONFIG_HOME="$TMP/waiting-config" exec "$CORRAL_BIN" encrypt early) \
+        >/dev/null 2>&1 &
+    ENCRYPTPID=$!
+    for _ in $(seq 50); do [ -e "$TMP/key-asked" ] && break; sleep 0.1; done
+    (cd "$PROJECT" && XDG_CONFIG_HOME="$ENCCFG" exec "$CORRAL_BIN" -u early sleep 31706) \
+        > "$TMP/early-out" 2>&1 &
+    BGPID=$!
+    sleep 1
+    is  'a start waits while encrypt asks for the passphrase' 'waits' \
+        "$(sleeping 31706 && echo runs || echo waits)"
+    has 'and says so' 'Waiting' "$(cat "$TMP/early-out")"
+    touch "$TMP/key-given"
+    wait "$ENCRYPTPID"
+    is  'and encrypt succeeds' '0' "$?"
+    await_sleep 31706
+    is  'and the sandbox then runs in the encrypted home' 'runs mounted' \
+        "$(sleeping 31706 && echo runs) $(grep -q " $TMP/homes/early " /proc/self/mountinfo && echo mounted)"
+    end_sleeper 31706
 
     # A failure before the deletion undoes the attempt, and the plain home is
     # what it was. An attempt that was killed leaves its temporary mount
