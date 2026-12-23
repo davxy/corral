@@ -194,6 +194,10 @@ from `/etc/skel`. A generated `passwd` gives the sandbox user, so `$HOME` and
 The sandbox users keep configuration, credentials and agent state apart. They
 all run under your uid, so they are not a privilege boundary.
 
+Each start sets the home and its cipher directory to mode 0700, so that other
+users of the host cannot read them. corral sets the mode of the `homes` root
+only when it creates it.
+
 ```
 $ corral list
 USER     SIZE  LAST USED         STATE     HOME
@@ -218,9 +222,10 @@ copy again and compares it with the original, and only then deletes the plain
 files. A home that never started is encrypted empty. It needs `cryfs`.
 
 Every start of the user mounts the cipher directory on the home, and the exit
-of the last sandbox of the user unmounts it. While a sandbox runs, the home is
-in clear on the host at `<homes>/NAME`. At rest, the cipher directory gives
-away the number of blocks, not the names, the sizes or the contents.
+of the last sandbox of the user unmounts it. A second start waits while the
+first one asks for the passphrase. While a sandbox runs, the home is in clear
+on the host at `<homes>/NAME`. At rest, the cipher directory gives away the
+number of blocks, not the names, the sizes or the contents.
 
 The passphrase comes from the `key_command` of the config, run with `sh -c`
 and the sandbox user as `$1`, else from the terminal:

@@ -2792,6 +2792,38 @@ is  'a started home shows the date of its last start' 'dated' \
        && echo dated || echo undated)"
 has 'a row ends with the path of the home' "$TMP/homes/unused" "$(row unused)"
 
+# A tool in the sandbox writes its tokens with the umask, so with a home of
+# mode 755 another user of the host could read them. An older corral made
+# such homes. The root can be a directory that the user shares on purpose, so
+# corral closes only a root that it makes.
+CLOSED="$TMP/closed/homes"
+mkdir -p "$TMP/closed-config/corral"
+printf 'homes = "%s"\nnetwork = "none"\n' "$CLOSED" > "$TMP/closed-config/corral/config.toml"
+closed_start() {
+    (umask 022; XDG_CONFIG_HOME="$TMP/closed-config" probe "$PROJECT" 'umask; echo > ~/file' 2>&1)
+}
+modes() { stat -c %a "$CLOSED" "$CLOSED/corral" | paste -sd ' '; }
+is 'a start keeps the umask of the caller' '0022' "$(closed_start)"
+is 'and makes a root and a home that only the caller can open' '700 700' "$(modes)"
+chmod 755 "$CLOSED" "$CLOSED/corral"
+closed_start >/dev/null
+is 'a start closes the home of an older corral, and not its root' '755 700' "$(modes)"
+# A filesystem without modes, such as vfat, refuses the chmod. The home worked
+# there before, so corral says it and goes on.
+is 'a home that corral cannot close gets a message, not an error' \
+   "Other users of this host can open '$CLOSED': Operation not permitted" \
+   "$(python3 - "$CORRAL_BIN" "$CLOSED" 2>&1 <<'EOF'
+import sys
+from pathlib import Path
+corral = {"__name__": "corral"}
+exec(open(sys.argv[1]).read(), corral)
+def refuse(*_):
+    raise PermissionError(1, "Operation not permitted")
+Path.chmod = refuse
+corral["make_private"](Path(sys.argv[2]))
+EOF
+)"
+
 # The size is what the home costs on disk, which is what decides whether it
 # is worth removing.
 head -c 1048576 /dev/zero > "$TMP/homes/unused/blob"
@@ -3038,6 +3070,106 @@ PY
     else
         bad 'a start refuses a cipher directory that a detached cryfs serves' 'the sandbox never started'
     fi
+
+    # A start that finds the home mounted by another sandbox has to keep it
+    # mounted. The other one can exit right after that look, and the sandbox
+    # then wrote to the directory under the mount point, in clear. A sleep in
+    # the test cannot hit this moment, so paused-start.py runs corral and stops
+    # after one step, until the file 'go' is there.
+    cat > "$TMP/paused-start.py" <<'EOF'
+import os, sys, time
+script, step, paused, go = sys.argv[1:5]
+del sys.argv[1:5]
+corral = {"__name__": "corral", "__file__": script}
+exec(open(script).read(), corral)
+real_step = corral[step]
+def step_and_pause(*args):
+    result = real_step(*args)
+    open(paused, "w").close()
+    while not os.path.exists(go):
+        time.sleep(0.02)
+    return result
+corral[step] = step_and_pause
+corral["main"]()
+EOF
+    # paused_start STEP - a start of 'locked' that stops after STEP.
+    paused_start() {
+        rm -f "$TMP/paused" "$TMP/go"
+        (cd "$PROJECT" && XDG_CONFIG_HOME="$ENCCFG" exec python3 -B "$TMP/paused-start.py" \
+            "$CORRAL_BIN" "$1" "$TMP/paused" "$TMP/go" -u locked \
+            sh -c 'cat ~/plain; echo late > ~/late') > "$TMP/paused-out" 2>&1 &
+        PAUSED=$!
+        for _ in $(seq 50); do [ -e "$TMP/paused" ] && break; sleep 0.1; done
+    }
+    # in_clear - what the start left under the mount point, which it empties.
+    in_clear() { [ "$(state)" = locked ] && find "$LOCKED" -mindepth 1 -printf '%f\n' -delete; }
+    for step in mounted seed_home; do
+        if sleeper 31705 -u locked; then
+            paused_start "$step"
+            kill "$(pgrep -f '^sleep 31705$')"
+            sleep 0.5
+            touch "$TMP/go"
+            wait "$PAUSED"
+            reap "$BGPID"
+            is "a start keeps the home that another sandbox leaves after '$step'" 'plain' \
+               "$(cat "$TMP/paused-out")"
+            is 'and writes nothing in clear' '' "$(in_clear)"
+            is 'and locks the home at its exit' 'locked' "$(state)"
+        else
+            bad "a start keeps the home that another sandbox leaves after '$step'" 'the sandbox never started'
+        fi
+    done
+    # No lock stops an unmount by hand, so the start has to see it.
+    printf 'secret\n' | CRYFS_FRONTEND=noninteractive CRYFS_NO_UPDATE_CHECK=true \
+        cryfs "$CIPHER" "$LOCKED" >/dev/null 2>&1
+    paused_start mounted
+    fusermount -u "$LOCKED"
+    touch "$TMP/go"
+    wait "$PAUSED"
+    isnt 'a start refuses a home that is unmounted by hand after the check' '0' "$?"
+    has  'and says so' "'$LOCKED' was unmounted" "$(cat "$TMP/paused-out")"
+    is   'and writes nothing in clear' '' "$(in_clear)"
+
+    # The cryfs of the last sandbox lives for a moment after the unmount, and a
+    # start in that moment failed. A process with its arguments stands in for
+    # it, and lives long enough to be seen.
+    python3 -c 'import time; time.sleep(1)' cryfs "$CIPHER" &
+    is 'a start waits for the cryfs of a sandbox that just ended' 'plain' "$(enc 'cat ~/plain')"
+    wait "$!"
+
+    # Two starts at the same time both found the home locked, and both ran
+    # cryfs on it. The key command runs between that look and cryfs, and takes
+    # a second, so it sees the other one.
+    mkdir -p "$TMP/homes/twice"
+    echo plain > "$TMP/homes/twice/plain"
+    echo secret4 > "$TMP/keys/twice"
+    (cd "$PROJECT" && XDG_CONFIG_HOME="$ENCCFG" "$CORRAL_BIN" encrypt twice >/dev/null 2>&1)
+    cat > "$TMP/slow-key" <<EOF
+mkdir "$TMP/asking" 2>/dev/null || touch "$TMP/asked-twice"
+sleep 1
+rmdir "$TMP/asking" 2>/dev/null
+cat "$TMP/keys/\$1"
+EOF
+    enc_config slow-config "key_command = \"sh $TMP/slow-key \$1\""
+    for start in 1 2; do
+        XDG_CONFIG_HOME="$TMP/slow-config" inside "$PROJECT" 'cat ~/plain' -u twice \
+            > "$TMP/twice-$start" 2>&1 &
+        eval "START$start=\$!"
+    done
+    wait "$START1" "$START2"
+    is 'two starts at the same time ask for one passphrase' 'once' \
+       "$([ -e "$TMP/asked-twice" ] && echo twice || echo once)"
+    is 'and both have the home' 'plain plain' "$(cat "$TMP/twice-1" "$TMP/twice-2" | paste -sd ' ')"
+    is 'and the last exit locks it' '' "$(grep -o " $TMP/homes/twice " /proc/self/mountinfo)"
+
+    # The cipher directory holds the config of cryfs, and with a copy another
+    # user of the host can try passphrases on another machine.
+    is 'encrypt closes the cipher directory and the mount point to other users' '700 700' \
+       "$(stat -c %a "$TMP/homes/.twice.cryfs" "$TMP/homes/twice" | paste -sd ' ')"
+    chmod 755 "$CIPHER" "$LOCKED"
+    enc true
+    is 'and a start closes those of an older corral' '700 700' \
+       "$(stat -c %a "$CIPHER" "$LOCKED" | paste -sd ' ')"
 
     # 'encrypt USER' moves a plain home into a cipher directory: a copy, read
     # back after a fresh mount and compared, and only then the deletion of the

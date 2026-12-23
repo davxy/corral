@@ -4,6 +4,7 @@ import argparse
 import contextlib
 import ctypes
 import errno
+import fcntl
 import filecmp
 import getpass
 import ipaddress
@@ -19,6 +20,7 @@ import signal
 import struct
 import subprocess
 import sys
+import time
 import tomllib
 from datetime import datetime
 from pathlib import Path
@@ -383,6 +385,32 @@ def staging_dir(homes, username):
     return homes / f".{username}.mount"
 
 
+def make_private(directory):
+    """Close DIRECTORY to the other users of the host, because a tool writes its
+    tokens with the umask. An older corral left it open. A filesystem without
+    modes, such as vfat, refuses."""
+    if directory.stat().st_mode & 0o077:
+        try:
+            directory.chmod(0o700)
+        except PermissionError as error:
+            print(f"Other users of this host can open '{directory}': {error.strerror}",
+                  file=sys.stderr)
+
+
+@contextlib.contextmanager
+def mount_lock(homes, username):
+    """One corral at a time looks for the mount of an encrypted home, makes it,
+    takes hold of it or ends it. A lock on the cipher directory itself fails on
+    NFS, which wants a file that is open for writing."""
+    path = generated_dir(homes, username) / "mount.lock"
+    lock = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(lock)
+
+
 def mounted(path):
     return any(point == path for _, _, point in mount_table())
 
@@ -447,45 +475,64 @@ def new_passphrase(config, username):
     return passphrase
 
 
-def unlock_home(homes, username, config):
-    """Mount the cipher directory on the home, unless it is mounted already.
+def mount_home(homes, username, config):
+    """Mount the cipher directory on the home.
 
     cryfs mounts a cipher directory a second time without a word, and two of
     them corrupt it. A 'cryfs-unmount' by hand under a running sandbox leaves
     exactly that: the mount point is gone, the daemon lives on through the
-    sandbox's bind.
+    sandbox's bind. The daemon of a sandbox that just ended is gone in a moment.
     """
-    home = homes / username
-    if mounted(home):
-        return
     cipher = cipher_dir(homes, username)
     if not shutil.which("cryfs"):
         raise SystemExit(f"the home of '{username}' is encrypted and needs 'cryfs'; is the cryfs "
                          f"package installed?")
-    if process_with("cryfs", str(cipher)):
-        raise SystemExit(f"cryfs already serves '{cipher}', mounted elsewhere or detached under "
-                         f"a sandbox that still runs, and a second mount would corrupt it.\n"
-                         f"Exit that sandbox, or unmount it, and try again.")
-    mount_cipher(cipher, home, read_passphrase(config, username))
+    deadline = time.monotonic() + 3
+    while process_with("cryfs", str(cipher)):
+        if time.monotonic() > deadline:
+            raise SystemExit(f"cryfs already serves '{cipher}', mounted elsewhere or detached "
+                             f"under a sandbox that still runs, and a second mount would corrupt "
+                             f"it.\nExit that sandbox, or unmount it, and try again.")
+        time.sleep(0.05)
+    mount_cipher(cipher, homes / username, read_passphrase(config, username))
+
+
+def unlock_home(homes, username, config):
+    """The encrypted home, mounted unless it is already. Returns a descriptor
+    that keeps it mounted; see run_and_lock."""
+    home = homes / username
+    with mount_lock(homes, username):
+        if not mounted(home):
+            mount_home(homes, username, config)
+        held = os.open(home, os.O_RDONLY | os.O_DIRECTORY)
+    # An unmount by hand takes no lock. The sandbox would write in clear.
+    if os.fstat(held).st_dev == homes.stat().st_dev:
+        raise SystemExit(f"'{home}' was unmounted while the sandbox started; try again.")
+    return held
 
 
 def prepare_home(homes, username, config, dry_run):
-    """The home, created, unlocked when it is encrypted, and seeded.
+    """Create the home, unlock it when it is encrypted, and seed it. Returns the
+    descriptor of unlock_home, or None for a plain home.
 
     A dry run mounts nothing, and the seed would then land on the bare mount
     point, which cryfs refuses as not empty from there on.
     """
     home = homes / username
+    cipher = cipher_dir(homes, username)
     if not home.is_dir():
         home.mkdir(parents=True)
         print(f"Created '{home}'.", file=sys.stderr)
-    if cipher_dir(homes, username).is_dir():
+    make_private(home)
+    held = None
+    if cipher.is_dir():
+        make_private(cipher)
         if dry_run:
-            print(shlex.join(cryfs_command(cipher_dir(homes, username), home)))
-            return home
-        unlock_home(homes, username, config)
+            print(shlex.join(cryfs_command(cipher, home)))
+            return None
+        held = unlock_home(homes, username, config)
     seed_home(home)
-    return home
+    return held
 
 
 def tree_entries(root):
@@ -1346,21 +1393,21 @@ def run_sandbox(command, carried):
     return 128 - status if status < 0 else status
 
 
-def run_and_lock(command, carried, home):
+def run_and_lock(command, carried, homes, username, held):
     """Run the sandbox, then lock the home unless another sandbox of the user
     still uses it.
 
     The kernel counts the users of each mount on its own, and a sandbox uses
     the home through a bind of its own, so the unmount on the host would go
     through under a running sandbox. Each corral holds the host mount open
-    instead, and fusermount refuses with 'busy' while any does.
+    instead, with HELD, and fusermount refuses with 'busy' while any does.
     """
-    held = os.open(home, os.O_RDONLY | os.O_DIRECTORY)
     try:
         return run_sandbox(command, carried)
     finally:
-        os.close(held)
-        subprocess.run(["fusermount", "-u", str(home)], capture_output=True)
+        with mount_lock(homes, username):
+            os.close(held)
+            subprocess.run(["fusermount", "-u", str(homes / username)], capture_output=True)
 
 
 def disk_usage(root):
@@ -1482,8 +1529,8 @@ def encrypt_home(rest):
         raise SystemExit(f"a sandbox of '{username}' runs; exit it first.")
     passphrase = new_passphrase(config, username)
     home.mkdir(parents=True, exist_ok=True)
-    cipher.mkdir()
-    staging.mkdir()
+    cipher.mkdir(mode=0o700)
+    staging.mkdir(mode=0o700)
     try:
         skipped = fill_cipher(home, cipher, staging, passphrase)
     except BaseException:
@@ -1493,7 +1540,7 @@ def encrypt_home(rest):
         raise
     staging.rmdir()
     shutil.rmtree(home)
-    home.mkdir()
+    home.mkdir(mode=0o700)
     print(f"Encrypted '{home}' into '{cipher}'.")
     if skipped:
         print(f"Left out {skipped} special file(s): a socket, a pipe or a device cannot live "
@@ -1877,7 +1924,7 @@ def expand_table(table, label):
 def expand_config(config):
     """The config with every value expanded, and the homes root created."""
     expanded = expand_table(config, CONFIG_PATH)
-    Path(expanded["homes"]).expanduser().mkdir(parents=True, exist_ok=True)
+    Path(expanded["homes"]).expanduser().mkdir(mode=0o700, parents=True, exist_ok=True)
     return expanded
 
 
@@ -1975,7 +2022,7 @@ def main():
     command, carried = build_command(sources, project, args, username)
     background = chosen_background(sources)
     homes = Path(settings["homes"]).expanduser()
-    home = prepare_home(homes, username, settings, args.dry_run)
+    held = prepare_home(homes, username, settings, args.dry_run)
     for label, flags in config_flags([(CONFIG_PATH, config)] + users, project, args):
         print(f"{label}: {shlex.join(flags)}", file=sys.stderr)
     flags = project_flags(project, args)
@@ -1989,8 +2036,8 @@ def main():
     if tinted:
         print(SET_BACKGROUND.format(background), end="", file=sys.stderr, flush=True)
     try:
-        if cipher_dir(homes, username).is_dir():
-            raise SystemExit(run_and_lock(command, carried, home))
+        if held is not None:
+            raise SystemExit(run_and_lock(command, carried, homes, username, held))
         raise SystemExit(run_sandbox(command, carried))
     finally:
         if tinted:
