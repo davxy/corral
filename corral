@@ -341,8 +341,7 @@ def guard_overlays(mounts):
     sources = [source for source, _, mode in mounts if mode == "tmp"]
     if not sources:
         return
-    mounted = [Path(line.split()[4])
-               for line in Path("/proc/self/mountinfo").read_text().splitlines()]
+    mounted = [point for _, _, point in mount_table()]
     for source in sources:
         for other in sources:
             if source in other.parents:
@@ -384,8 +383,7 @@ def staging_dir(homes, username):
 
 
 def mounted(path):
-    return any(Path(line.split()[4]) == path
-               for line in Path("/proc/self/mountinfo").read_text().splitlines())
+    return any(point == path for _, _, point in mount_table())
 
 
 def process_with(*arguments):
@@ -567,14 +565,15 @@ def generated_etc(directory, username, guest_home, shell):
     The sandbox runs as the caller's own uid and gid, under the sandbox user's
     name. passwd matters because some tools read $HOME while others call
     getpwuid(). Both have to give the sandbox home, or agent state lands in a
-    directory that is not mounted.
+    directory that is not mounted. The files stay bytes, because a user can put
+    any byte but a newline into a field.
     """
     uid, gid = os.getuid(), os.getgid()
 
     def replaced(source, number, added):
-        lines = [line for line in Path(source).read_text().splitlines()
-                 if line.split(":")[2:3] != [str(number)]]
-        return "\n".join(lines + [added]) + "\n"
+        lines = [line for line in Path(source).read_bytes().removesuffix(b"\n").split(b"\n")
+                 if line.split(b":")[2:3] != [str(number).encode()]]
+        return b"\n".join(lines + [os.fsencode(added)]) + b"\n"
 
     files = {
         "/etc/passwd": replaced("/etc/passwd", uid,
@@ -582,9 +581,9 @@ def generated_etc(directory, username, guest_home, shell):
         "/etc/group": replaced("/etc/group", gid, f"{username}:x:{gid}:"),
     }
     written = {}
-    for guest, text in files.items():
+    for guest, content in files.items():
         path = directory / Path(guest).name
-        path.write_text(text)
+        path.write_bytes(content)
         written[guest] = path
     return written
 
@@ -649,14 +648,16 @@ def mount_table():
     """(device, root, mount point) of each mount, from /proc/self/mountinfo.
 
     The file writes a space, a tab, a newline and a backslash in a path as an
-    octal escape. A name that is not UTF-8 stays as the bytes that os gives.
+    octal escape. Any other byte is there as it is, so a name does not have to
+    be UTF-8, and it can hold what splitlines takes for the end of a line.
     """
     def path(field):
         return Path(re.sub(r"\\([0-7]{3})", lambda escape: chr(int(escape[1], 8)), field))
 
     table = []
-    for line in Path("/proc/self/mountinfo").read_text(errors="surrogateescape").splitlines():
-        fields = line.split()
+    text = os.fsdecode(Path("/proc/self/mountinfo").read_bytes())
+    for line in text.removesuffix("\n").split("\n"):
+        fields = line.split(" ")
         table.append((fields[2], path(fields[3]), path(fields[4])))
     return table
 

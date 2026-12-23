@@ -2612,6 +2612,47 @@ EOF
         CORRAL_BIN=$ALIASED corral_err "$FPROJECT" --dry-run
         is 'and with / there, a project file can still mount' '0' "$PSTATUS"
         project_file
+
+        # Any user of the host can choose the name of a mount point, with
+        # fusermount, and a field of the own line in /etc/passwd, with chfn.
+        # Neither file has to be UTF-8, and only a newline ends a line there.
+        # One such name from another user stopped every start with a traceback.
+        latin=$(printf 'caf\351')
+        separator=$(printf 'a\342\200\250b\rc')
+        LISTED="$TMP/listed homes"
+        mkdir -p "$TMP/listed-config/corral" "$LISTED/crypt" "$LISTED/.crypt.cryfs"
+        echo "homes = \"$LISTED\"" > "$TMP/listed-config/corral/config.toml"
+        # listed - the state of 'crypt' in 'corral list' on the aliased host.
+        listed() {
+            XDG_CONFIG_HOME="$TMP/listed-config" "$ALIASED" list 2>/dev/null |
+                grep -o 'unlocked\|locked'
+        }
+        for name in "$latin" "$separator"; do
+            label=$(printf %q "$name")
+            aliased "$ZONE/other" "$VISIBLE/$name"
+            is "a start works with a mount at $label" 'ran' \
+               "$(CORRAL_BIN=$ALIASED probe "$PROJECT" 'echo ran')"
+            if has_overlay_bwrap; then
+                is "and with a :tmp mount" 'secret' \
+                   "$(CORRAL_BIN=$ALIASED reads "$ZONE/other/secret" -m "$ZONE/other::tmp")"
+            else
+                skip "and with a :tmp mount" 'bwrap is older than 0.11.0'
+            fi
+            is 'and list reads the mounts' 'locked' "$(listed)"
+        done
+        # mountinfo has a space as an octal escape. An unlocked home that reads
+        # as locked gets a second cryfs, which corrupts it.
+        aliased "$ZONE/other" "$LISTED/crypt"
+        is 'a mounted home under a path with a space is unlocked' 'unlocked' "$(listed)"
+
+        odd="corral-odd:x:64123:64123:$latin$separator:/:/bin/sh"
+        # Not in $TMP: corral hides each second mount of a file in /tmp.
+        { cat /etc/passwd; printf '%s\n' "$odd"; } > "$ZONE/passwd"
+        aliased "$ZONE/passwd" /etc/passwd
+        is 'an entry of /etc/passwd that is not UTF-8 stays as it is' \
+           "$(printf '%s\n' "$odd" | od -An -tx1)" \
+           "$(CORRAL_BIN=$ALIASED probe "$PROJECT" \
+              'LC_ALL=C grep -a -A1 "^corral-odd:" /etc/passwd | head -n 1 | od -An -tx1')"
     fi
 fi
 
