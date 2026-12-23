@@ -1469,12 +1469,34 @@ is 'a file in a parent directory is not read' 'unset' \
 is 'the file is not read without -p' 'unset' \
    "$(inside "$FPROJECT" 'echo "${RUST_LOG:-unset}"')"
 
-# The host network has the services on the host loopback, and the abstract
-# sockets, such as the one of an X server, which have no path to hide. The
+# The file can take network away, but not give more than the config does: the
 # repository would choose it for a caller who may never have read the file.
+# The host network has the services on the host loopback, and the abstract
+# sockets, such as the one of an X server, which have no path to hide. And
+# 'private' sends out what a sandbox reads, also where the config has 'none'.
+NETCFG="$TMP/network-config"
+mkdir -p "$NETCFG/corral"
+# asks MODE CONFIG_LINES... - whether a file with MODE is 'refused' or 'taken'
+# when the config has CONFIG_LINES in place of its network.
+asks() {
+    project_file "network = \"$1\""
+    { sed '/^network = /d' "$XDG_CONFIG_HOME/corral/config.toml"; printf '%s\n' "${@:2}"; } \
+        > "$NETCFG/corral/config.toml"
+    XDG_CONFIG_HOME="$NETCFG" corral_err "$FPROJECT" --dry-run
+    case "$ERR_OUT" in *'refusing the network'*) echo refused;; *) echo taken;; esac
+}
+is 'config none, file private: refused' 'refused' "$(asks private 'network = "none"')"
+is 'config none, file host: refused' 'refused' "$(asks host 'network = "none"')"
+is 'config private, file host: refused' 'refused' "$(asks host 'network = "private"')"
+is 'no network in the config, file host: refused' 'refused' "$(asks host)"
+is 'config host, file host: taken' 'taken' "$(asks host 'network = "host"')"
+is 'config host, file private: taken' 'taken' "$(asks private 'network = "host"')"
+is 'config private, file none: taken' 'taken' "$(asks none 'network = "private"')"
+is 'the section of the user counts as the config' 'refused' \
+   "$(asks private 'network = "host"' '[users.corral]' 'network = "none"')"
 project_file 'network = "host"'
 corral_err "$FPROJECT" --dry-run
-isnt 'the host network in the file is refused' '0' "$PSTATUS"
+isnt 'a refused network stops the start' '0' "$PSTATUS"
 has  'the refusal names the flag' "'-n host'" "$ERR_OUT"
 is   'the caller can still ask for it' "$host_links" \
      "$(probe "$FPROJECT" "python3 -c '$links'" -n host)"
@@ -2439,6 +2461,27 @@ else
     project_file "mounts = [\"$XCFG/corral:/tmp/c:rw\"]"
     XDG_CONFIG_HOME="$XCFG" corral_err "$FPROJECT" --dry-run
     isnt 'and a project file cannot mount it' '0' "$PSTATUS"
+    project_file
+
+    # The homes root holds the credentials of every sandbox user. In the home
+    # it is hidden with the home. Elsewhere, each sandbox could read the homes
+    # of the others, and a project file could mount them writable and leave a
+    # link there, which corral follows on the host at the next start.
+    HCFG="$TMP/homes-config"
+    HROOT="$ZONE/homes"
+    mkdir -p "$HCFG/corral" "$HROOT/other"
+    echo token > "$HROOT/other/token"
+    sed "s|^homes = .*|homes = \"$HROOT\"|" "$XDG_CONFIG_HOME/corral/config.toml" \
+        > "$HCFG/corral/config.toml"
+    is 'a homes root outside the home is hidden' 'gone' \
+       "$(XDG_CONFIG_HOME="$HCFG" reads "$HROOT/other/token")"
+    XDG_CONFIG_HOME="$HCFG" probe "$PROJECT" 'echo kept > ~/file' >/dev/null
+    is 'and the sandbox home in it is still a host write' 'kept' "$(cat "$HROOT/corral/file" 2>&1)"
+    for mount in "$HROOT" "$HROOT/.corral"; do
+        project_file "mounts = [\"$mount:/tmp/h:rw\"]"
+        XDG_CONFIG_HOME="$HCFG" corral_err "$FPROJECT" --dry-run
+        isnt "a project file cannot mount ${mount#"$ZONE/"}" '0' "$PSTATUS"
+    done
     project_file
 
     # The root bind brings in every host mount, and a tmpfs or a /dev/null

@@ -49,7 +49,8 @@ HOSTNAME = "corral"
 
 # 'private' gives the sandbox its own network namespace with a userspace stack,
 # so the internet works but the host's own loopback services do not answer.
-NETWORKS = ("private", "host", "none")
+# The order is from the most open to the strictest; see choose_network.
+NETWORKS = ("host", "private", "none")
 DEFAULT_NETWORK = "private"
 
 # Sockets through which anyone can have a name resolved from the host network:
@@ -673,10 +674,13 @@ def hidden_paths(sources, extra):
     Links are resolved, because bwrap refuses to mount on one, and /home is
     one on Fedora Atomic. The real home is hidden also when it is not under
     /home, such as /root, and so is XDG_CONFIG_HOME outside the home: the
-    corral config in it runs its commands on the host. Each of them, and each
-    scratch directory, is hidden also where another mount shows it.
+    corral config in it runs its commands on the host. The homes root outside
+    the home holds the credentials of the other sandbox users. Each of them,
+    and each scratch directory, is hidden also where another mount shows it.
     """
-    specs = HIDDEN + ("/home", "~", str(XDG_CONFIG_HOME)) + tuple(config_hide(sources)) + extra
+    homes = setting(sources, "homes")[1]
+    specs = (HIDDEN + ("/home", "~", str(XDG_CONFIG_HOME), homes) + tuple(config_hide(sources))
+             + extra)
     paths = [Path(spec).expanduser().resolve() for spec in specs]
     table = mount_table()
     paths += [alias for path in paths + [scratch.resolve() for scratch in SCRATCH]
@@ -822,6 +826,25 @@ def choose_user(config, project, args):
     return username
 
 
+def choose_network(sources, project, args):
+    """The mode of -n, else of the project file, else of the config.
+
+    The project file comes with a repository, so it can take network away from
+    the sandbox, but not give more than the config does.
+    """
+    network = args.net or setting(sources, "network")[1] or DEFAULT_NETWORK
+    if network not in NETWORKS:
+        raise SystemExit(f"invalid network '{network}': expected one of {', '.join(NETWORKS)}")
+    asked = project.get("network")
+    if args.net or not asked:
+        return network
+    if NETWORKS.index(asked) < NETWORKS.index(network):
+        raise SystemExit(f"refusing the network '{asked}' of '{PROJECT_FILE}': it is more open "
+                         f"than '{network}', which applies without the file.\n"
+                         f"Pass it as '-n {asked}'.")
+    return asked
+
+
 def chosen_vpn(sources, args):
     """The wg-quick config of --vpn, else of the 'vpn' key, and what names it."""
     if args.vpn:
@@ -857,13 +880,7 @@ def chosen_background(sources):
 
 
 def build_command(sources, project, args, username):
-    if project.get("network") == "host" and not args.net:
-        raise SystemExit(f"refusing the network 'host' of '{PROJECT_FILE}': it gives the sandbox "
-                         f"the services of the host loopback.\nPass it as '-n host'.")
-    network = (args.net or project.get("network") or setting(sources, "network")[1]
-               or DEFAULT_NETWORK)
-    if network not in NETWORKS:
-        raise SystemExit(f"invalid network '{network}': expected one of {', '.join(NETWORKS)}")
+    network = choose_network(sources, project, args)
     vpn, vpn_origin = chosen_vpn(sources, args)
     if vpn:
         if network != "private":

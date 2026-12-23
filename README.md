@@ -166,10 +166,11 @@ expands nothing, `--force` does not apply to it, and corral does not look for
 it in parent directories. An `env` entry needs a value: only `-e NAME` and the
 config forward a host variable. A `user` other than `default_user` must be in
 `project_users` of the config, because a user brings its home and the output
-of its commands. corral refuses `network = "host"` unless you pass `-n`,
-because the host network has the services on the host loopback and the
-abstract sockets, such as the one of an X server. Every start prints what it
-added:
+of its commands. The `network` cannot be more open than that of the config, in
+the order `host`, `private`, `none`. A more open one needs `-n` from you. The
+host network has the services on the host loopback and the abstract sockets,
+such as the one of an X server, and `private` can send out what the sandbox
+reads. Every start prints what it added:
 
 ```
 $ corral -p
@@ -273,6 +274,8 @@ Hidden:
   the path down to the project are left.
 - `$XDG_CONFIG_HOME` where it is not in your home. It holds the corral config,
   whose `$(...)` values run on the host.
+- The `homes` root where it is not in your home. It holds the credentials of
+  the other sandbox users.
 - Each directory under the `hide` key, in the same way. With
   `hide = ["/mnt/ssd/develop"]`, a project there does not see the projects
   next to it. corral refuses a mount or a project in a parent of a hidden
