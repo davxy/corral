@@ -181,12 +181,14 @@ $ corral -p
 ```
 
 Read this line for a repository that you did not write. A project file cannot
-mount `/`, a [hidden](#filesystem) directory, `/tmp`, `/var/tmp`, `/proc`, a
-path in one of them or a parent of one, except the project and the paths in
-it. It cannot mount a hidden file or a directory that holds one, also in the
-project. So for a project in your home or in `/tmp`, `../core` needs
-`-m ../core`. corral refuses a file with a character that does not print, such
-as an escape, because it can change what the line shows.
+mount `/`, a [hidden](#filesystem) directory, `/tmp`, `/var/tmp`, `/proc`,
+`/dev`, a path in one of them or a parent of one, except the project and the
+paths in it. It cannot mount a hidden file or a directory that holds one, also
+in the project. So for a project in your home or in `/tmp`, `../core` needs
+`-m ../core`. A `rw` mount in the file must be a path of the project, and not
+one that a flag or the config mounts as `ro` or `tmp`. corral refuses a file
+with a character that does not print, such as an escape, because it can change
+what the line shows.
 
 ## Sandbox users
 
@@ -302,6 +304,12 @@ Hidden:
   next to it. corral refuses a mount or a project in a parent of a hidden
   directory, because that shows it again. `--force` lifts this for `-m` and
   `-p`.
+- What a symbolic link leads to, when a sandbox can have made the link. With
+  `-p`, a program can replace a directory of the project with a link to
+  `~/.ssh`, and the next start would mount that. So corral refuses such a link
+  to a hidden directory, and to any directory outside the project for a `rw`
+  mount or for `-p`. A link that is directly in your home is fine. Name the
+  target of the link, or pass `--force`.
 - `$XDG_RUNTIME_DIR`, which holds the sockets of the ssh and gpg agents.
 - `/run`, where the system daemons keep their sockets. The sandbox gets an
   empty one with the targets of the links in `/etc`, such as
@@ -314,8 +322,13 @@ Hidden:
 - The sockets of Docker, containerd, podman, libvirt and pcscd, and the
   files under the `hide` key. corral covers them with `/dev/null`, also where
   a mount shows them again. Access to the Docker socket is root on the host.
-- `/var/snap/lxd/common/lxd` and `/var/lib/incus`. LXD and Incus keep their
-  sockets there, and a daemon that starts or restarts makes a new socket.
+  In a writable mount, the sandbox cannot rename a directory on the way to
+  such a file, because the next start would not find the file. For the same
+  reason corral refuses a `hide` path through a symbolic link that the sandbox
+  can write: use the path that the link leads to.
+- `/var/snap/lxd/common/lxd`, `/var/lib/lxd` and `/var/lib/incus`. LXD and
+  Incus keep their sockets there, and a daemon that starts or restarts makes a
+  new socket.
 - Each of these, and the host `/tmp`, `/var/tmp` and `$XDG_RUNTIME_DIR`,
   where a second mount on the host shows it, such as a btrfs top level
   mounted for backups or a bind of `/run` at `/var/run`. A bind of
@@ -378,7 +391,8 @@ mounts = [
 
 Mount only what the sandbox needs. A mount of `~/.config` or `~/.local` also
 gives it the tokens there, and a writable mount lets it change a program that
-you later run outside the sandbox.
+you later run outside the sandbox. `~/.local` needs `--force`, because it holds
+the default `homes` root.
 
 ## `:tmp` mounts
 
@@ -496,8 +510,10 @@ each of them makes the host loopback reachable.
 `pasta` connects from the host to the address that the sandbox asks for. So
 an address of the host, such as the one of `docker0`, reaches every host
 service on `0.0.0.0`, and the network of a bridge reaches its containers and
-VMs. corral refuses these addresses and networks in the sandbox. The LAN of
-an interface with a default route stays reachable.
+VMs. corral refuses these addresses in the sandbox, and each network that the
+host reaches through a bridge or another Ethernet interface without a default
+route. The LAN of an interface with a default route stays reachable, and so do
+the networks behind a VPN of the host.
 
 `host` shares the network of the host. Use it to reach a service on the host
 loopback, or to let the host reach the sandbox.
@@ -565,19 +581,25 @@ seccomp filter also refuses the `TIOCSTI` and `TIOCLINUX` ioctls.
 - The sandbox can write to your clipboard with the escape sequence OSC 52, but
   the answer to a query of the clipboard arrives empty.
 - An answer of your terminal that comes after the exit is dropped. corral waits
-  for it, at most one second.
+  for it, until the terminal sends nothing for one second.
 - In a pipeline, such as `corral make | less`, the keys are for the other
   programs. The sandbox gets them when it changes the settings of its terminal,
   as a menu or a password prompt does, or when no program takes a line that you
-  typed. While corral does not read the keys, also in the background, it
-  removes the queries to the terminal from the output.
+  typed. It loses them when another program changes the settings of your
+  terminal, as `ssh` does when it asks for a password. corral does not see a
+  program that asks without such a change.
+- In a pipeline and in the background, corral removes the queries to the
+  terminal and the mouse modes from the output, because another program could
+  read the answer. A menu such as `fzf` then starts half a second later.
 - After a `kill -9` of corral, your terminal stays in raw mode. Type `reset`.
 
 ## Memory and processes
 
 A sandbox gets at most 80% of the memory, with its `/tmp` and the other
 scratch directories included, and no swap. It gets at most 16384 processes and
-threads. Without these limits, one program in it can stop the whole host.
+threads. Without these limits, one program in it can stop the whole host. The
+`cryfs` of an [encrypted home](#encrypted-homes) runs outside the sandbox, and
+gets at most 4 GiB of its own.
 
 ```toml
 memory_limit = "16G"    # K, M, G or T, a part such as "50%", or "none"
@@ -610,11 +632,20 @@ boundary against hostile code.
   shows. An editor replaces a file when it saves, and `rm -r` with a new
   `git clone` replaces a directory. A path that the host makes after the
   start shows too.
+- A filesystem that the host mounts while a sandbox runs, such as a disk under
+  `/mnt`, also shows in the sandbox. bwrap makes only the mounts of the start
+  read only, so the sandbox can write there what you can write, also below a
+  `ro` mount. Put the mount point under `hide`, and the filesystem does not
+  show. corral does not cut the sandbox off from the later mounts of the host,
+  because then it would not see an unmount either, and would keep the
+  filesystem in use until it exits.
 - The mount table in the sandbox still shows the path, the type and the source
   of each host mount under a hidden directory, but not its files.
 - `private` and `host` have full outbound access, the LAN included.
 - Under `private`, an address or a bridge that the host gets after the start,
-  such as a new Docker network, stays reachable from the sandbox.
+  such as a new Docker network, stays reachable from the sandbox. So does an
+  address that only a NAT rule of the host sends to a guest, such as the one
+  of a Kubernetes service: only root can read those rules.
 - `-n host` reaches a daemon on a TCP port of the host loopback, for example
   `dockerd -H tcp://127.0.0.1:2375`.
 - Anything in a sandbox can use the credentials in its home. After

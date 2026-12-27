@@ -470,6 +470,7 @@ class Terminal:
         self.scanned = 0
         self.place = "1;1"
         self.delay = 0
+        self.title_delay = self.first_delay = 0
         self.step = tempfile.NamedTemporaryFile("w", suffix=".sh")
         self.shell, self.fd = pty.fork()
         if self.shell == 0:
@@ -514,7 +515,8 @@ class Terminal:
             if query["place"]:
                 self.place = query["place"]
                 continue
-            time.sleep(self.delay)
+            time.sleep(self.first_delay or (query["title"] and self.title_delay) or self.delay)
+            self.first_delay = 0
             if query["cursor"]:
                 self.type(f"\x1b[{self.place}R")
             elif query["title"]:
@@ -552,6 +554,37 @@ elif case == "answer-exit":
     terminal.run(f"{corral} printf '\\033[6n\\033[21tasked'; {LEFT}")
     terminal.expect("asked")
     print("left", terminal.expect(r"left=(.*?)\.\r")[1])
+elif case == "answer-forged":
+    # corral waits for an answer that it knows. This command asks for the cursor
+    # at every place of the terminal, so each single answer is there before.
+    terminal.first_delay, terminal.title_delay = 0.5, 0.1
+    code = """import sys
+places = [(row, column) for row in range(1, 25) for column in range(1, 81)]
+sys.stdout.write("".join("\\033[%d;%dH\\033[6n" % place for place in places) + "\\033[21t" * 5 + "asked")"""
+    terminal.run(f"{corral} {python(code)}; {LEFT}")
+    terminal.expect("asked")
+    print("left", terminal.expect(r"left=(.*?)\.\r")[1][-60:])
+elif case == "answer-pipeline":
+    # The other program reads the terminal while corral has the keys, and it
+    # would take a part of the answers as typed.
+    asks = """import os, sys, time, tty
+terminal = os.open("/dev/tty", os.O_RDWR)
+tty.setraw(terminal)
+time.sleep(0.8)
+os.write(terminal, b"\\033[32mgreen" + b"\\033[21t" * 200 + b"asked")
+time.sleep(1)"""
+    reads = """import os, select
+terminal = os.open("/dev/tty", os.O_RDONLY | os.O_NONBLOCK)
+taken = 0
+while not select.select([0], [], [], 0.001)[0]:
+    try:
+        taken += len(os.read(terminal, 1000))
+    except BlockingIOError:
+        pass
+print("taken", taken, "end")"""
+    terminal.run(f"{corral} {python(asks)} | {python(reads)}")
+    print(ascii(terminal.expect(r"\S*green\S*asked")[0]))
+    print(terminal.expect(r"taken (\d+) end")[1])
 elif case == "answer-stopped":
     terminal.delay = 0.2
     terminal.run(f"{corral} sh -c 'printf \"\\033[6n\\033[21tasked\"; kill -TSTP 0; echo resumed'")
@@ -690,6 +723,30 @@ elif case == "password":
     time.sleep(0.7)
     terminal.type("secret\r")
     print(terminal.expect(r"word (\w*)\.")[1], ascii(terminal.expect(r"\n(.*?)end")[1]))
+elif case == "late-password":
+    # As above, but the sandbox has the keys when the question comes. The answer
+    # is a line, as the settings of the shell give it, and after it the sandbox
+    # can get the keys again.
+    code = """import os, select, time, tty
+terminal = os.open("/dev/tty", os.O_RDWR)
+tty.setraw(terminal)
+seen, end = b"", time.monotonic() + 6
+while time.monotonic() < end and not seen.endswith(b"k"):
+    if select.select([terminal], [], [], 0.1)[0]:
+        seen += os.read(terminal, 100)
+print("seen", ascii(seen), "end", flush=True)"""
+    terminal.run(f"{corral} {python(code)} | sh -c 'sleep 1.2; old=$(stty -g < /dev/tty); "
+                 "stty -echo < /dev/tty; echo asks; read -r word < /dev/tty; "
+                 "stty \"$old\" < /dev/tty; echo \"word $word.\"; cat'; stty -a")
+    terminal.expect("asks")
+    terminal.type("s")
+    time.sleep(0.7)
+    terminal.type("ecret\r")
+    print(terminal.expect(r"word (\w*)\.")[1])
+    time.sleep(0.9)
+    terminal.type("k")
+    print(terminal.expect(r"seen (.*?) end")[1])
+    print(*terminal.expect(r"(-?icanon).*?(-?extproc)").groups())
 elif case == "sleepy-source":
     # The left side is a copy of the shell, which holds the terminal open.
     terminal.run(f"{{ sleep 20; }} | {corral} {python(KEY.replace('sys.stdin.read()', repr('data')))}")
@@ -765,9 +822,9 @@ elif case == "hangup":
     result.unlink(missing_ok=True)
 EOF
 }
-TERMINAL_CASES='devices answer-exit answer-stopped answer-background clipboard copy input early-end
+TERMINAL_CASES='devices answer-exit answer-forged answer-pipeline answer-stopped answer-background clipboard copy input early-end
     interrupt size suspend suspend-loud background shell settings killed closed pager
-    password asks substitution two sleepy-source tee flood complete hangup'
+    password late-password asks substitution two sleepy-source tee flood complete hangup'
 mkdir -p "$TMP/terminal"
 # Most of a case is a wait, so all cases of a mode run at the same time.
 for mode in $modes; do
@@ -787,7 +844,10 @@ on_own_terminal() {
 on_own_terminal devices $'own\nown' 'the sandbox has a terminal of its own, also in a pipeline'
 on_own_terminal answer-exit "left ''" 'an answer that comes after the exit does not reach the shell'
 on_own_terminal answer-stopped $'left \'\'\nresumed' 'nor does one that comes after a stop'
-on_own_terminal answer-background "'\\x1b[31mred[6n[21tasked'"$'\nleft \'\'' \
+on_own_terminal answer-forged "left ''" 'nor does one when the command asked for every place of the cursor'
+on_own_terminal answer-pipeline $'\'\\x1b[32mgreenasked\'\n0' \
+                'another program of a pipeline gets no answer to a query of the sandbox'
+on_own_terminal answer-background "'\\x1b[31mredasked'"$'\nleft \'\'' \
                 'in the background only the colors get out, not the queries'
 on_own_terminal clipboard "b'\\x1b]52;\\x07k'" 'the sandbox cannot read the clipboard'
 on_own_terminal copy "'\\x1b]52;c;Y29weQ==\\x07done'" 'but it can write to it'
@@ -804,6 +864,8 @@ on_own_terminal killed '0' 'the sandbox dies with corral'
 on_own_terminal closed '0' 'and with the terminal'
 on_own_terminal pager 'q more' 'a pager after corral keeps the keys'
 on_own_terminal password "secret ''" 'a password for another program does not reach the sandbox'
+on_own_terminal late-password $'secret\nb\'k\'\nicanon -extproc' \
+                'also when the sandbox has the keys already'
 on_own_terminal asks 'yes' 'a command in a pipeline can ask on the terminal'
 on_own_terminal substitution 'x chosen' 'so can one in a command substitution'
 on_own_terminal two 'data x chosen' 'and the last of two sandboxes in a pipeline'
@@ -838,11 +900,29 @@ is 'a quote before the same digits is plain text' '\xe2\x80\x9d52;text' \
    "$(relay_result keys '\xe2\x80\x9d52;text')"
 is 'Ctrl-C gets through an answer without an end' '\x1b]52;\x03a' \
    "$(relay_result keys '\x1b]52;c;c2Vj' 'cmV0\x03a')"
+is 'two answers in a row in the 8-bit mode are both empty' '\x9d52;\x9c\x9d52;\x9ca' \
+   "$(relay_result keys '\x9d52;c;c2Vj\x9c\x9d52;c;c2Vj\x9ca')"
+is 'so is one after a letter of two bytes' '\xc3\xa9\x9d52;\x9c' \
+   "$(relay_result keys '\xc3\xa9\x9d52;c;c2Vj\x9c')"
+# A title can end with any byte, and with the end of its answer that byte looks
+# like the start of a character.
+is 'and one after an answer that ends like a character' '\x9dl\xe2\x9c\x9d52;\x9c' \
+   "$(relay_result keys '\x9dl\xe2\x9c\x9d52;c;c2Vj\x9c')"
 is 'colors, cursor moves and erase are not queries' '\x1b[1;31ma\x1b[0m\x1b[2;3H\x1b[K\x1b[?25l' \
    "$(relay_result output '\x1b[1;31ma\x1b[0m\x1b[2;3H\x1b[K\x1b[?25l')"
 is 'a color query, a device query and ENQ are' 'abcd' \
    "$(relay_result output 'a\x1b]11;?\x07b\x1bP+q544e\x1b\\c\x05d')"
 is 'the 8-bit form of an escape is one too' 'a6n' "$(relay_result output 'a\xc2\x9b6n')"
+# What stays after a removal must not make a new escape.
+is 'nor does a removed escape leave one' 'a\x9b6nb\x9b6n[6n' \
+   "$(relay_result output 'a\xc2\xc2\x9b\x9b6nb\xc2\x1b\x9b6n\x1b\x1b[5n[6n')"
+# In a pipeline each program of the sandbox runs without queries. What less and
+# vim send without one has to arrive, and no rest of a removed one may show.
+is 'the sequences of a full-screen program stay' \
+   '\x1b[?1h\x1b=\x1b(B\x1b[m\x1b7\x1b[2;5r\x1b8\x1bM\x1b[?12;25h\x1b[2 q\x1b[3Z' \
+   "$(relay_result output '\x1b[?1h\x1b=\x1b(B\x1b[m\x1b7\x1b[2;5r\x1b8\x1bM\x1b[?12;25h\x1b[2 q\x1b[3Z')"
+is 'and a removed one leaves no text' 'abcdefg' \
+   "$(relay_result output 'a\x1b[22;0;0tb\x1b[>4;2mc\x1b[?ud\x1b[?1004he\x1b[?25$pf\x1b]2;title\x07g')"
 
 # TIOCSTI pushes characters into the input of a terminal, and TIOCLINUX can
 # paste the selection of a text console. The own terminal already keeps them
@@ -1175,6 +1255,20 @@ if has_overlay_bwrap; then
     is 'an explicit guest path is honoured for tmp' 'base' \
        "$(probe "$PROJECT" 'cat /scratch/sub/file' -m "$TMP/lower:/scratch:tmp")"
 
+    # bwrap has no form of the option that takes a descriptor, so it gets the path
+    # of one. A program that inherits it opens '..' there and is on the host, past
+    # every mount of the sandbox.
+    echo outside > "$TMP/next-to-lower"
+    is 'no program in the sandbox has a directory of the host open' '' \
+       "$(probe "$PROJECT" 'for fd in /proc/[0-9]*/fd/*; do
+              [ ! -d "$fd" ] || { readlink "$fd"; cat "$fd/../next-to-lower"; }; done' \
+          -m "$TMP/lower:/first:tmp" 2>&1)"
+    is 'each of two tmp mounts shows its own directory' 'base base v0' \
+       "$(mkdir -p "$TMP/lower-2"; echo v0 > "$TMP/lower-2/file"
+          echo $(probe "$PROJECT" 'cat /first/sub/file /between/sub/file; echo new > /last/file &&
+                 cat /last/file | sed s/new/v0/' \
+          -m "$TMP/lower:/first:tmp" -m "$TMP/lower:/between" -m "$TMP/lower-2:/last:tmp"))"
+
     # An overlay inside the project needs the project bound first. Emitted before
     # that bind, the bind covers the overlay and the write lands on the host, which
     # is the exact opposite of what ':tmp' was asked for.
@@ -1338,6 +1432,64 @@ corral_err "$PROJECT" -u 'Bad Name' --dry-run
 isnt 'an invalid user name is refused' '0' "$PSTATUS"
 corral_err "$PROJECT" -n bogus --dry-run
 isnt 'an unknown network mode is refused' '0' "$PSTATUS"
+
+# A sandbox with -p can put a link in the place of any directory of the project,
+# and the next start with the same flags would mount what the link names: the
+# ssh keys, or the corral config, whose '$(...)' runs on the host. corral cannot
+# see who made a link, but a sandbox can only make one where it can write.
+PLANTED="$HOMETMP/planted"
+KEYS="$HOMETMP/keys"
+mkdir -p "$PLANTED/vendor" "$KEYS" "$HOMETMP/realhome"
+echo key > "$KEYS/file"
+ln -sfn ../../keys "$PLANTED/vendor/sdk"
+for mode in ro rw tmp; do
+    corral_err "$PROJECT" -m "$PLANTED/vendor/sdk:/tmp/sdk:$mode" --dry-run
+    isnt "$mode: a source behind a link to a hidden directory is refused" '0' "$PSTATUS"
+    has  "$mode: the refusal names the link and its target" \
+         "mount '$KEYS': the link '$PLANTED/vendor/sdk' leads there" "$ERR_OUT"
+done
+is   '--force lifts it for a flag' 'key' \
+     "$(probe "$PROJECT" 'cat /tmp/sdk/file' -m "$PLANTED/vendor/sdk:/tmp/sdk" --force)"
+is   'and a flag can name the target' 'key' \
+     "$(probe "$PROJECT" 'cat /tmp/sdk/file' -m "$KEYS:/tmp/sdk")"
+corral_err "$PROJECT" -m "$PLANTED/vendor/sdk/file:/tmp/sdk" --dry-run
+isnt 'a link in the middle of the source counts too' '0' "$PSTATUS"
+# The caller made the link in the home, but not the one that it leads to.
+ln -sfn "$PLANTED/vendor/sdk" "$HOMETMP/realhome/sdk"
+HOME="$HOMETMP/realhome" corral_err "$PROJECT" -m "$HOMETMP/realhome/sdk:/tmp/sdk" --dry-run
+isnt 'and so does one behind another link' '0' "$PSTATUS"
+ln -sfn "$KEYS" "$HOMETMP/realhome/notes"
+HOME="$HOMETMP/realhome" corral_err "$PROJECT" -m "$HOMETMP/realhome/notes:/tmp/sdk" --dry-run
+is   'a link in the home itself is of the caller' '0' "$PSTATUS"
+# A sandbox that can write here can write the corral config, link or not.
+mkdir -p "$HOMETMP/realhome/.config/corral"
+cp "$XDG_CONFIG_HOME/corral/config.toml" "$HOMETMP/realhome/.config/corral/"
+ln -sfn ../../keys "$HOMETMP/realhome/.config/editor"
+HOME="$HOMETMP/realhome" XDG_CONFIG_HOME="$HOMETMP/realhome/.config" \
+    corral_err "$PROJECT" -m "$HOMETMP/realhome/.config/editor:/tmp/sdk" --dry-run
+is   'and so is one in the config directory' '0' "$PSTATUS"
+mkdir -p "$PLANTED/release-2"
+ln -sfn release-2 "$PLANTED/current"
+corral_err "$PROJECT" -m "$PLANTED/current:/tmp/sdk:rw" --dry-run
+is   'a link to its neighbour gives nothing new' '0' "$PSTATUS"
+mkdir -p "$PLANTED/core"
+ln -sfn ../core "$PLANTED/vendor/core"
+corral_err "$PLANTED" -m "./vendor/core:/tmp/sdk:rw" --dry-run
+is   'nor does a link to a directory of the project' '0' "$PSTATUS"
+
+# corral takes the directory of the kernel, which has no links, so the start
+# would show nothing of the detour.
+corral_err "$PLANTED/vendor/sdk" --dry-run
+isnt 'a project behind such a link is refused' '0' "$PSTATUS"
+has  'the refusal says how to go there' "cd -P" "$ERR_OUT"
+corral_err "$PLANTED/vendor/sdk" --force --dry-run
+is   '--force lifts that too' '0' "$PSTATUS"
+corral_err "$KEYS" --dry-run
+is   'the directory itself is not refused' '0' "$PSTATUS"
+(cd "$PLANTED/vendor/sdk" && "$CORRAL_BIN" --dry-run >/dev/null 2>&1)
+is   'nor is a start there without -p' '0' "$?"
+(cd "$PLANTED/vendor/sdk" && "$CORRAL_BIN" -m .:/tmp/sdk --dry-run >/dev/null 2>&1)
+isnt 'but a mount of it is' '0' "$?"
 
 # corral checks the project and each mount source by path, and bwrap mounts
 # them by path later. A process that can write there, such as a sandbox with
@@ -1942,13 +2094,35 @@ wg set peer private-key "$dir/peer.key" listen-port 51820 \
     peer "$(cat "$dir/client.pub")" allowed-ips 10.99.0.2/32
 ip address add 10.99.0.1/24 dev peer
 ip link set peer up
-python3 -c 'import socket
-server = socket.create_server(("0.0.0.0", 8000))
+ip route add 10.66.0.0/16 dev peer
+# A container at the other end of a link, a network behind it, a bridge with a
+# default route only for IPv6, and addresses that only a route makes local.
+ip link add guest type veth peer name guest-end
+ip address add 10.77.0.1 peer 10.77.0.2/32 dev guest
+ip link set guest up
+ip link set guest-end up
+ip route add 10.88.0.0/24 via 10.77.0.2 dev guest
+ip address add 2001:db8:77::1/64 dev guest nodad
+ip link add bridge type dummy
+ip address add 10.55.0.1/24 dev bridge
+ip address add 2001:db8:55::1/64 dev bridge nodad
+ip link set bridge up
+ip route add 2001:db8:66::/64 via 2001:db8:55::2 dev bridge
+ip route add local 203.0.113.0/28 dev lo
+ip address add 2001:db8::1/64 dev uplink nodad
+ip address add fe80::1234/64 dev uplink nodad
+ip route add default via 2001:db8::fe dev uplink
+ip route add default via 2001:db8:55::fe dev bridge metric 4000
+for address in 0.0.0.0 ::; do
+    python3 -c 'import socket, sys
+family = socket.AF_INET6 if ":" in sys.argv[1] else socket.AF_INET
+server = socket.create_server((sys.argv[1], 8000), family=family)
 while True:
-    client, (address, _) = server.accept()
+    client, (address, *_) = server.accept()
     client.sendall(address.encode() + b"\n")
-    client.close()' &
-trap 'kill $!' EXIT
+    client.close()' $address &
+done
+trap 'kill $(jobs -p)' EXIT
 sleep 0.5
 setpriv --inh-caps=-all --ambient-caps=-all "$@"
 EOF
@@ -1963,19 +2137,38 @@ fake_probe() {
 }
 
 whoami='import socket, sys
-s = socket.socket(); s.settimeout(3)
 try:
-    s.connect((sys.argv[1], 8000)); print(s.recv(64).decode().strip())
+    s = socket.create_connection((sys.argv[1], 8000), 3); print(s.recv(64).decode().strip())
 except OSError:
     print("closed")'
 
 # The keys are made by wg, so a host without it skips like a host whose kernel
 # cannot make the interfaces of the fake host.
+FAKE_HOST=
 if (umask 077; for name in peer client stranger; do
         wg genkey > "$VPN/$name.key" && wg pubkey < "$VPN/$name.key" > "$VPN/$name.pub" || exit 1
     done) 2>/dev/null &&
-   pasta --config-net --no-map-gw --quiet -- /bin/true >/dev/null 2>&1 &&
    unshare --user --map-current-user --net --keep-caps bash "$VPN/host.sh" true 2>/dev/null; then
+    FAKE_HOST=1
+fi
+# pasta connects from the host, so the routes of the host apply. All that leads
+# to the host itself or to a guest of it is refused: each address, also one that
+# only a route makes local, and what is behind an interface without a default
+# route. Not the network of the uplink, which is the LAN, and not a network at
+# the other end of a tunnel. The bridge is an uplink too, but only for IPv6.
+refused='10.55.0.0/24 10.55.0.1 10.77.0.1 10.77.0.2 10.88.0.0/24 10.99.0.0/24 10.99.0.1
+         192.0.2.1 198.51.100.1 2001:db8:55::1 2001:db8:77::/64 2001:db8:77::1 2001:db8::1
+         203.0.113.0/28'
+if [ -n "$FAKE_HOST" ] && command -v pasta >/dev/null; then
+    is 'private: what leads to the host or to a guest of it is refused' "$(echo $refused)" \
+       "$(cd "$PROJECT" && echo $(unshare --user --map-current-user --net --keep-caps \
+          bash "$VPN/host.sh" "$CORRAL_BIN" -p -n private --dry-run |
+          grep -o 'route add prohibit [0-9a-f.:/]*' | sed 's/.* //; s|/32$||; s|/128$||' | LC_ALL=C sort))"
+else
+    skip 'private: what leads to the host or to a guest of it is refused' 'no fake host here'
+fi
+if [ -n "$FAKE_HOST" ] &&
+   pasta --config-net --no-map-gw --quiet -- /bin/true >/dev/null 2>&1; then
     # A wg-quick config as a provider gives it. PostUp is a command that
     # wg-quick runs as root on the host, and corral must run none of them.
     client_conf() {
@@ -1996,9 +2189,16 @@ if (umask 077; for name in peer client stranger; do
     # the uplink is the LAN, and it stays reachable.
     is 'private: an address of the host is refused' 'closed' \
        "$(fake_probe "python3 -c '$whoami' 198.51.100.1")"
-    is 'private: the host addresses and the networks off the uplink are refused' \
-       '10.99.0.0/24 10.99.0.1 192.0.2.1 198.51.100.1' \
-       "$(fake_probe "echo \$(ip route show type prohibit | awk '{ print \$2 }' | sort)")"
+    is 'private: the sandbox has the routes that refuse it' "$(echo $refused | tr ' ' '\n' | grep -v :)" \
+       "$(fake_probe "ip route show type prohibit | awk '{ print \$2 }' | sort")"
+    is 'private: so is one that only a route of the host makes local' 'closed' \
+       "$(fake_probe "python3 -c '$whoami' 203.0.113.5")"
+    # No route refuses a link-local address: the interface is part of the
+    # address, and the kernel looks only at the routes of that interface.
+    is 'fake host: the link-local address of the uplink answers on the host network' \
+       'fe80::1234' "$(fake_probe "python3 -c '$whoami' fe80::1234%uplink" -n host | sed 's/%.*//')"
+    is 'private: it is refused' 'closed' \
+       "$(fake_probe "python3 -c '$whoami' fe80::1234%uplink")"
     is 'vpn: the sandbox has only the loopback and the tunnel' 'lo wg0' \
        "$(fake_probe "python3 -c '$links'" --vpn "$VPN/client.conf")"
     is 'vpn: the peer answers through the tunnel' '10.99.0.2' \
@@ -2248,6 +2448,28 @@ done
 corral_err "$FPROJECT" --force --dry-run
 isnt '--force does not lift the /proc refusal' '0' "$PSTATUS"
 rm "$FPROJECT/procs"
+# The same for /dev: other programs of the host leave their data in /dev/shm.
+for spec in /dev/shm:/tmp/shm /dev:/tmp/hostdev; do
+    project_file "mounts = [\"$spec\"]"
+    corral_err "$FPROJECT" --dry-run
+    isnt "the host /dev is refused from the file: $spec" '0' "$PSTATUS"
+    has  "the refusal names /dev: $spec" "corral hides '/dev'" "$ERR_OUT"
+done
+
+# A path of the project is writable anyway, unless the caller took that away.
+mkdir -p "$FPROJECT/granted"
+project_file 'mounts = ["./granted:/tmp/s:rw"]'
+corral_err "$FPROJECT" --dry-run
+is   'the file can mount a path of the project writable' '0' "$PSTATUS"
+corral_err "$FPROJECT" -m "$PROJECT:/tmp/other" --dry-run
+is   'also with a read-only mount of another path' '0' "$PSTATUS"
+for flag in .::ro .::tmp ./granted::ro ./granted/inner::ro; do
+    mkdir -p "$FPROJECT/granted/inner"
+    corral_err "$FPROJECT" -m "$flag" --dry-run
+    isnt "but not what the caller made read only: -m $flag" '0' "$PSTATUS"
+    has  "the refusal names the mode: -m $flag" "'rw'" "$ERR_OUT"
+done
+rm -r "$FPROJECT/granted"
 
 project_file 'force = true'
 corral_err "$FPROJECT" --dry-run
@@ -2821,6 +3043,15 @@ if [ -S "$DSOCK" ]; then
     is 'a mount on top of the directory leaves nothing to hide' 'ran' \
        "$(XDG_CONFIG_HOME="$MCFG" probe "$PROJECT" 'echo ran' \
           -m "$DAEMON" -m "$TMP/sibling:$DAEMON")"
+    # The sandbox can put a link in its home, and bwrap follows it for the mount
+    # and for the /dev/null. A later mount on the text parent of the link must
+    # not take the /dev/null away, because the socket shows at the other path.
+    mkdir -p "$TMP/homes/corral/first" "$TMP/homes/corral/second" "$TMP/sibling"
+    ln -sfn ../second "$TMP/homes/corral/first/link"
+    is 'a link in the target and a later mount do not uncover the socket' 'refused' \
+       "$(XDG_CONFIG_HOME="$MCFG" connects "$PROJECT" /home/corral/second/daemon/daemon.sock \
+          -m "$DAEMON:~/first/link/daemon" -m "$TMP/sibling:~/first")"
+    rm -r "$TMP/homes/corral/first" "$TMP/homes/corral/second"
     mount_config "hide = [\"$TMP/daemon-link/daemon.sock\"]"
     is 'a hide path through a symbolic link names the socket' 'refused' \
        "$(XDG_CONFIG_HOME="$MCFG" connects "$PROJECT" "$DSOCK" -m "$DAEMON")"
@@ -2845,7 +3076,64 @@ chmod 311 "$TMP/sealed"
 mount_config "hide = [\"$TMP/sealed/daemon.sock\"]"
 is 'a hidden path that the caller cannot open does not stop the start' 'ran' \
    "$(XDG_CONFIG_HOME="$MCFG" probe "$PROJECT" 'echo ran' -m "$TMP/sealed")"
+# But the caller owns this one, and so does the sandbox: a chmod, or a user
+# namespace of its own, opens it again.
+echo secret > "$TMP/sealed/open"
+chmod 000 "$TMP/sealed/open"
+opened="chmod 700 '$TMP/sealed' '$TMP/sealed/open' 2>/dev/null
+        cat '$TMP/sealed/open' 2>/dev/null; echo end"
+is 'the sandbox can open a closed file of the caller' $'secret\nend' \
+   "$(XDG_CONFIG_HOME="$MCFG" probe "$PROJECT" "$opened" -m "$TMP/sealed::rw")"
+chmod 311 "$TMP/sealed"; chmod 000 "$TMP/sealed/open"
+mount_config "hide = [\"$TMP/sealed/open\"]"
+is 'so a closed file is hidden too' 'end' \
+   "$(XDG_CONFIG_HOME="$MCFG" probe "$PROJECT" "$opened" -m "$TMP/sealed::rw")"
 chmod 700 "$TMP/sealed"
+
+# A rename moves the file, and the next start would look for it at the old path.
+# A mount point has no other name, so corral makes each directory on the way one.
+STASH="$TMP/stash"
+mkdir -p "$STASH/config/deep"
+echo secret > "$STASH/config/deep/env"
+mount_config "hide = [\"$STASH/config/deep/env\"]"
+for where in project mount; do
+    case $where in
+        project) dir=$STASH; inner=$STASH; flags=() ;;
+        mount)   dir=$PROJECT; inner=/tmp/stash; flags=(-m "$STASH:/tmp/stash:rw") ;;
+    esac
+    XDG_CONFIG_HOME="$MCFG" probe "$dir" \
+        "mv '$inner/config/deep' '$inner/config/moved'; mv '$inner/config' '$inner/moved'" \
+        "${flags[@]}" >/dev/null
+    is "$where: no directory on the way to a hidden file can change its name" 'secret' \
+       "$(cat "$STASH/config/deep/env" 2>&1)"
+    is "$where: the file stays hidden, and files next to it are written" 'new' \
+       "$(XDG_CONFIG_HOME="$MCFG" probe "$dir" "cat '$inner/config/deep/env' 2>/dev/null
+          echo new > '$inner/config/deep/new'; cat '$inner/config/deep/new'" "${flags[@]}")"
+    is "$where: on the host" 'new' "$(cat "$STASH/config/deep/new" 2>&1)"
+    rm -rf "$STASH/moved" "$STASH/config/moved"; mkdir -p "$STASH/config/deep"
+    echo secret > "$STASH/config/deep/env"; rm -f "$STASH/config/deep/new"
+done
+# A sandbox can also close the directory, so that corral cannot look into it.
+chmod 600 "$STASH/config"
+XDG_CONFIG_HOME="$MCFG" corral_err "$STASH" --dry-run
+isnt 'a project with a closed directory on the way is refused' '0' "$PSTATUS"
+has  'the refusal names the directory' "$STASH/config" "$ERR_OUT"
+chmod 700 "$STASH/config"
+
+# corral hides what a link leads to. A sandbox that can write the link can give
+# it another target, and the next start would hide only that one.
+ln -sfn config/deep/env "$STASH/env-link"
+mount_config "hide = [\"$STASH/env-link\"]"
+XDG_CONFIG_HOME="$MCFG" corral_err "$STASH" --dry-run
+isnt 'a hide path through a link in the project is refused' '0' "$PSTATUS"
+has  'the refusal names the path to use' "'$STASH/config/deep/env'" "$ERR_OUT"
+XDG_CONFIG_HOME="$MCFG" corral_err "$PROJECT" -m "$STASH:/tmp/stash:rw" --dry-run
+isnt 'and so is one through a link in a writable mount' '0' "$PSTATUS"
+XDG_CONFIG_HOME="$MCFG" corral_err "$PROJECT" -m "$STASH:/tmp/stash" --dry-run
+is   'but not in a read-only one' '0' "$PSTATUS"
+XDG_CONFIG_HOME="$MCFG" corral_err "$STASH" -m .::ro --dry-run
+is   'nor in a project that is read only' '0' "$PSTATUS"
+
 mount_config 'hide = ["daemon.sock"]'
 XDG_CONFIG_HOME="$MCFG" corral_err "$PROJECT" --dry-run
 isnt 'a relative hide path is refused' '0' "$PSTATUS"
@@ -2949,7 +3237,7 @@ fi
 # of the test, with a tmpfs on /var, stands in for the host.
 cat > "$TMP/late-host" <<'EOF'
 mount -t tmpfs tmpfs /var || exit 1
-mkdir -p /var/tmp /var/lib/other /var/lib/incus /var/snap/lxd/common/lxd
+mkdir -p /var/tmp /var/lib/other /var/lib/incus /var/lib/lxd /var/snap/lxd/common/lxd
 listener=
 listen() {
     python3 -c 'import socket, sys, time
@@ -2991,7 +3279,8 @@ late() {
 if unshare --user --map-root-user --mount true 2>/dev/null; then
     is 'a socket made after the start in a directory that is not hidden is reached' 'connected' \
        "$(late /var/lib/other/unix.socket '' 'listen /var/lib/other/unix.socket')"
-    for socket in /var/lib/incus/unix.socket /var/snap/lxd/common/lxd/unix.socket; do
+    for socket in /var/lib/incus/unix.socket /var/lib/lxd/unix.socket \
+                  /var/snap/lxd/common/lxd/unix.socket; do
         is "$socket: made after the start, it refuses a connection" 'refused' \
            "$(late "$socket" '' "listen $socket")"
         is "$socket: made again after the start, it refuses a connection" 'refused' \
@@ -3001,6 +3290,37 @@ else
     skip 'the sockets that a host daemon makes after the start' 'no user namespace with its own mounts here'
 fi
 rm -f "$PROJECT/late.py" "$PROJECT/started" "$PROJECT/changed"
+
+# A filesystem that the host mounts while the sandbox runs shows in it, and
+# writable: bwrap makes only the mounts of the start read only. The README tells
+# the way out, a 'hide' of the mount point, so that has to hold.
+LATE="$VISIBLE/late-mount"
+mkdir -p "$LATE"
+cat > "$TMP/mount-host" <<'EOF'
+mount --make-rshared / || exit 1
+unshare --user --map-user="$CALLER_UID" --map-group="$CALLER_GID" \
+    "$CORRAL_BIN" -p sh -c 'touch started; for _ in $(seq 100); do
+        [ -e changed ] && break; sleep 0.1; done
+        cat "$0/file" 2>/dev/null || echo gone; touch "$0/written" 2>/dev/null && echo written' "$LATE" &
+for _ in $(seq 100); do [ -e started ] && break; sleep 0.1; done
+mount -t tmpfs -o mode=777 late "$LATE"
+echo late > "$LATE/file"
+touch changed
+wait
+EOF
+late_mount() {
+    rm -f "$PROJECT/started" "$PROJECT/changed"
+    echo $(cd "$PROJECT" && LATE=$LATE CALLER_UID=$(id -u) CALLER_GID=$(id -g) \
+        CORRAL_BIN=$CORRAL_BIN unshare --user --map-root-user --mount sh "$TMP/mount-host" 2>/dev/null)
+}
+if unshare --user --map-root-user --mount true 2>/dev/null && [ "$(late_mount)" = 'late written' ]; then
+    mount_config "hide = [\"$LATE\"]"
+    is 'hide keeps out a filesystem that the host mounts later' 'gone' \
+       "$(XDG_CONFIG_HOME="$MCFG" late_mount)"
+else
+    skip 'hide keeps out a filesystem that the host mounts later' 'a later mount does not show here'
+fi
+rm -f "$PROJECT/started" "$PROJECT/changed"
 
 
 section 'hidden directories'
@@ -3036,9 +3356,43 @@ else
     isnt 'but not from a project file' '0' "$PSTATUS"
     project_file
 
+    # The home is hidden, so the list of tmpfs mounts leaves out what is inside
+    # it. The refusal needs that directory: the bind would show it again.
+    mkdir -p "$HOMETMP/area/secret"
+    echo secret > "$HOMETMP/area/secret/file"
+    mount_config "hide = [\"$HOMETMP/area/secret\"]"
+    XDG_CONFIG_HOME="$MCFG" corral_err "$HOMETMP/area" --dry-run
+    isnt 'a project that holds a hidden directory of the home is refused' '0' "$PSTATUS"
+    has  'the refusal names it' "$HOMETMP/area/secret" "$ERR_OUT"
+    XDG_CONFIG_HOME="$MCFG" corral_err "$PROJECT" -m "$HOMETMP/area" --dry-run
+    isnt 'and so is a mount' '0' "$PSTATUS"
+    is   '--force shows it' 'secret' \
+         "$(XDG_CONFIG_HOME="$MCFG" reads "$HOMETMP/area/secret/file" -m "$HOMETMP/area" --force)"
+
     mount_config "hide = [\"$VISIBLE/zone-link\"]"
     is 'a hidden directory named through a link is hidden' 'gone' \
        "$(XDG_CONFIG_HOME="$MCFG" reads "$ZONE/other/secret")"
+
+    # The file of a repository must not choose what the sandbox can write.
+    project_file "mounts = [\"$ZONE/other:/tmp/other:rw\"]"
+    corral_err "$FPROJECT" --dry-run
+    isnt 'a project file cannot make a path outside the project writable' '0' "$PSTATUS"
+    has  'the refusal names the mode' "'rw'" "$ERR_OUT"
+    project_file "mounts = [\"$ZONE/other:/tmp/other\"]"
+    corral_err "$FPROJECT" --dry-run
+    is   'but it can mount that path read only' '0' "$PSTATUS"
+    project_file
+
+    # What a sandbox shows anyway is no loss behind a link, but only read only.
+    mkdir -p "$ZONE/linked"
+    ln -sfn ../other "$ZONE/linked/other"
+    is 'a link to a directory that shows is no reason to refuse' 'secret' \
+       "$(reads /tmp/other/secret -m "$ZONE/linked/other:/tmp/other")"
+    corral_err "$PROJECT" -m "$ZONE/linked/other:/tmp/other:rw" --dry-run
+    isnt 'but it is for a writable mount' '0' "$PSTATUS"
+    mount_config "mounts = [\"$ZONE/linked/other:/tmp/other:rw\"]"
+    XDG_CONFIG_HOME="$MCFG" corral_err "$PROJECT" --force --dry-run
+    isnt 'also in the config, and --force does not lift that' '0' "$PSTATUS"
 
     # A tmpfs inside another one would leave an empty mount point in it.
     mount_config "hide = [\"$ZONE\", \"$ZONE/other\"]"
@@ -3390,6 +3744,24 @@ is  'a started home shows the date of its last start' 'dated' \
        && echo dated || echo undated)"
 has 'a row ends with the path of the home' "$TMP/homes/unused" "$(row unused)"
 
+# A sandbox that can write to the root could put a link to the corral config in
+# the place of a home, and the next start of that user would write there. So a
+# project that holds the root needs --force, and a start follows no link.
+mkdir -p "$TMP/rooted/share/homes" "$TMP/rooted-config/corral"
+echo "homes = \"$TMP/rooted/share/homes\"" > "$TMP/rooted-config/corral/config.toml"
+XDG_CONFIG_HOME="$TMP/rooted-config" corral_err "$TMP/rooted/share" -n none --dry-run
+isnt 'a project that holds the homes root is refused' '0' "$PSTATUS"
+has  'the refusal names the root' "$TMP/rooted/share/homes" "$ERR_OUT"
+mkdir -p "$TMP/behind-home"
+chmod 755 "$TMP/behind-home"
+ln -s "$TMP/behind-home" "$TMP/homes/linkhome"
+corral_err "$PROJECT" -u linkhome true
+isnt 'a home that is a link is refused' '0' "$PSTATUS"
+has  'the refusal names it' "$TMP/homes/linkhome" "$ERR_OUT"
+is   'and corral changed nothing behind it' '755 ' \
+     "$(stat -c %a "$TMP/behind-home") $(ls -A "$TMP/behind-home")"
+rm "$TMP/homes/linkhome"
+
 # A tool in the sandbox writes its tokens with the umask, so with a home of
 # mode 755 another user of the host could read them. An older corral made
 # such homes. The root can be a directory that the user shares on purpose, so
@@ -3520,10 +3892,16 @@ is   'and remove works when it has ended' '0' "$status"
 mkdir -p "$TMP/homes/shut/cache/pkg" "$TMP/homes/shut/closed/in" "$TMP/behind-link"
 echo data | tee "$TMP/homes/shut/cache/pkg/file" "$TMP/homes/shut/closed/in/file" > "$TMP/behind-link/file"
 ln -s "$TMP/behind-link" "$TMP/homes/shut/link"
+# A relative mkdir can go deeper than the longest path that the kernel takes.
+python3 -c 'import os, sys
+os.chdir(sys.argv[1])
+for _ in range(60):
+    os.mkdir("d" * 100)
+    os.chdir("d" * 100)' "$TMP/homes/shut"
 chmod 555 "$TMP/homes/shut/cache/pkg" "$TMP/behind-link"
 chmod 000 "$TMP/homes/shut/closed" "$TMP/homes/shut"
 out=$(printf 'y\n' | (cd "$PROJECT" && "$CORRAL_BIN" remove shut 2>&1)); status=$?
-is    'remove deletes a home with read-only and closed directories' '0 gone' \
+is    'remove deletes a home with read-only, closed and deep directories' '0 gone' \
       "$status $([ -e "$TMP/homes/shut" ] && echo there || echo gone)"
 hasnt 'without a traceback' 'Traceback' "$out"
 is    'and leaves the directory behind a link as it is' '555 data' \
@@ -3556,6 +3934,55 @@ is 'a bwrap of the caller counts' 'yes' "$(found "$(id -u)")"
 is 'and one of another user does not' 'no' "$(found "$(($(id -u) + 1))")"
 pkill -P "$DECOY"
 wait "$DECOY"
+
+# corral runs outside the memory limit of the sandbox, so what a sandbox leaves
+# must not decide how much memory corral takes. The kernel reads a command line
+# from the memory of its process, which can make it as long as it likes. And a
+# home can hold more directories than a list of them has space.
+# peak CODE - the most memory that Python takes for CODE in corral, in MiB.
+peak() {
+    python3 - "$CORRAL_BIN" "$1" <<'EOF'
+import sys, tracemalloc
+corral = {"__name__": "corral", "__file__": sys.argv[1]}
+exec(open(sys.argv[1]).read(), corral)
+code = compile(sys.argv[2], "code", "exec")
+tracemalloc.start()
+exec(code, corral)
+print(tracemalloc.get_traced_memory()[1] >> 20)
+EOF
+}
+LONG=$((32 << 20))
+python3 -c 'import ctypes, mmap, sys, time
+length = int(sys.argv[1])
+area = mmap.mmap(-1, length, mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+start = ctypes.addressof(ctypes.c_char.from_buffer(area))
+libc = ctypes.CDLL(None)
+libc.sbrk.restype = ctypes.c_void_p
+heap = libc.sbrk(0)
+fields = [start, start + 1, start, start, heap, heap, start, start, start + length, start, start,
+          0, 0xffffffff << 32]
+libc.prctl(35, 14, (ctypes.c_uint64 * 13)(*fields), ctypes.c_ulong(104), 0)
+time.sleep(60)' "$LONG" &
+LONGPID=$!
+sleep 0.5
+if [ "$(wc -c < "/proc/$LONGPID/cmdline")" -ge "$LONG" ]; then
+    is 'a process with a long command line takes no memory of corral' 'less than 16 MiB' \
+       "$(used=$(peak 'process_with("bwrap", "--bind", "x")')
+          [ "$used" -lt 16 ] && echo 'less than 16 MiB' || echo "$used MiB")"
+else
+    skip 'a process with a long command line takes no memory of corral' 'the kernel gives none'
+fi
+kill "$LONGPID"
+mkdir -p "$TMP/wide"
+(cd "$TMP/wide" && seq -f 'a-directory-with-a-long-name-%.0f' 20000 | xargs mkdir)
+is 'nor does a home with many directories' 'less than 1 MiB, 20000 entries' \
+   "$(used=$(peak "count = sum(1 for _ in tree_entries(Path('$TMP/wide')))")
+      [ "$used" -lt 1 ] && echo "less than 1 MiB, $(find "$TMP/wide" -mindepth 1 | wc -l) entries" ||
+      echo "$used MiB")"
+is 'also when corral deletes it' 'less than 1 MiB, gone' \
+   "$(used=$(peak "delete_tree(Path('$TMP/wide'))")
+      [ "$used" -lt 1 ] && echo "less than 1 MiB, $([ -e "$TMP/wide" ] && echo there || echo gone)" ||
+      echo "$used MiB")"
 
 # A sandbox that can write to the homes root could leave a link in the place
 # of a generated file, and the next start wrote through it to a host file.
@@ -3714,6 +4141,15 @@ memory_limit = \"64M\""
         if await_sleep 31701; then
             is 'a second sandbox of the user sees the same home' 'plain' "$(enc 'cat ~/plain')"
             is 'and its exit leaves the home unlocked for the first' 'unlocked' "$(state)"
+            # cryfs serves the home from outside the sandbox, and a program can
+            # make it take memory. It has to live on after the first sandbox, so
+            # it has a scope of its own.
+            if systemd-run --user --scope --quiet --collect true 2>/dev/null; then
+                is 'cryfs has a memory limit of its own' '4294967296' \
+                   "$(cat "/sys/fs/cgroup$(cut -d: -f3- "/proc/$(pgrep -f "^cryfs .*$CIPHER")/cgroup")/memory.max")"
+            else
+                skip 'cryfs has a memory limit of its own' 'no systemd session of the user'
+            fi
             kill "$(pgrep -f '^sleep 31701$')"
             reap "$BGPID"
             is 'the exit of the last sandbox locks the home' 'locked' "$(state)"
