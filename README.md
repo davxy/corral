@@ -107,9 +107,10 @@ a secret without the secret in it:
 env = ["GH_TOKEN=$(pass github/token)", "DATA=$HOME/datasets"]
 ```
 
-The commands run on the host with `sh -c` at every start, with your terminal
-as stdin, so `pass` can ask for the passphrase. A failed command or an unset
-variable stops the run. `$$` is a literal `$`.
+The commands run on the host with `sh` at every start, with your terminal as
+stdin, so `pass` can ask for the passphrase. They start in `/`, because Python
+or git would load code of a repository from the current directory. A failed
+command or an unset variable stops the run. `$$` is a literal `$`.
 
 A host path under `mounts` must be absolute or start with `~`, and `--force`
 does not apply to it. Every start prints the config mounts, variables, VPN and
@@ -161,8 +162,9 @@ env = ["RUST_LOG=debug"]
 ```
 
 The order is config, then the [settings of the user](#settings-per-user), then
-project file, then flags. `-n` and `-u` replace the earlier value. Mounts and variables add up, and a later entry for the same
-target or name wins.
+project file, then flags. `-n` and `-u` replace the earlier value. Mounts and
+variables add up, and a later entry for the same target or name wins. A mount
+inside another one is always on top of it.
 
 The file comes with a repository, so corral trusts it less than the config. It
 expands nothing, `--force` does not apply to it, and corral does not look for
@@ -188,7 +190,14 @@ in the project. So for a project in your home or in `/tmp`, `../core` needs
 `-m ../core`. A `rw` mount in the file must be a path of the project, and not
 one that a flag or the config mounts as `ro` or `tmp`. corral refuses a file
 with a character that does not print, such as an escape, because it can change
-what the line shows.
+what the line shows. It also refuses a file that is a link out of the project,
+or larger than 64 KiB. For a mount through a link, the line shows the directory
+that the link leads to.
+
+A mount or a variable of the file can change which program a command runs, for
+example with a mount on `~/.local/bin` or with `PATH`. So each command that you
+give to `corral -p` can run code of the repository, with the tokens in the
+sandbox. Use a sandbox user without tokens for such a repository.
 
 ## Sandbox users
 
@@ -234,8 +243,9 @@ first one asks for the passphrase. While a sandbox runs, the home is in clear
 on the host at `<homes>/NAME`. At rest, the cipher directory gives away the
 number of blocks, not the names, the sizes or the contents.
 
-The passphrase comes from the `key_command` of the config, run with `sh -c`
-and the sandbox user as `$1`, else from the terminal:
+The passphrase is the first line that the `key_command` of the config prints,
+else it comes from the terminal. `sh` runs the command, with the sandbox user
+as `$1`:
 
 ```toml
 key_command = "pass show corral/$1"
@@ -243,6 +253,12 @@ key_command = "pass show corral/$1"
 
 Without a key command, `encrypt` asks twice. There is no recovery: a lost
 passphrase is a lost home.
+
+Encrypt a home before you put a token in it. `encrypt` deletes the plain files,
+but it cannot erase them: the disk keeps their blocks until something else
+uses them, and a snapshot of the filesystem keeps them for good. For a home
+that already holds tokens, make new ones after `encrypt`, and delete the
+snapshots.
 
 cryfs cannot hold sockets, pipes, devices and hard links. `encrypt` leaves the
 first three out and says how many, and a hard link becomes a file of its own.
@@ -254,11 +270,16 @@ of the cipher directory. `corral remove NAME` unmounts and deletes the cipher
 directory too. Both `encrypt` and `remove` refuse while a sandbox of the user
 runs, and a start waits while one of them works.
 
-Do not run `cryfs-unmount` on a home while a sandbox uses it. It is a lazy
-unmount: the mount point goes, the cryfs process lives on through the
+Do not run `cryfs-unmount` on a home while a sandbox uses it or starts. It is
+a lazy unmount: the mount point goes, the cryfs process lives on through the
 sandbox, and a second mount of the cipher directory would corrupt it. corral
-refuses to start the user until that process is gone. A killed corral leaves
-the home unlocked until the next sandbox of the user exits.
+refuses to start the user until that process is gone. A sandbox that starts
+at that moment writes in clear to the mount point.
+
+corral also locks the home when the terminal closes or when it gets SIGTERM. A
+program on the host that uses the home keeps it unlocked, and corral then says
+so. After SIGKILL the home stays unlocked until the next sandbox of the user
+exits.
 
 corral also refuses to start the user when the cipher directory is gone,
 because the sandbox would write in clear. If you decrypted the home by hand,
@@ -292,13 +313,16 @@ Hidden:
   the path down to the project are left. Your real home is `$HOME`, and also
   the one in the password database: `sudo -E` makes them differ.
 - `$XDG_CONFIG_HOME` where it is not in your home. It holds the corral config,
-  whose `$(...)` values run on the host.
+  whose `$(...)` values run on the host. When the config is a link, such as to
+  `~/dotfiles`, corral hides also the file or the directory it leads to.
 - The `homes` root where it is not in your home. It holds the credentials of
   the other sandbox users.
-- `/var/lib/systemd/coredump` and `/var/crash`, which hold the memory of your
-  crashed programs, `/var/log/journal`, and `/media`, where removable drives
-  are mounted. `coredumpctl` and `journalctl` find nothing inside. To use
-  them, pass `-m /var/lib/systemd/coredump -m /var/log/journal`.
+- `/var/lib/systemd/coredump`, `/var/lib/apport/coredump` and `/var/crash`,
+  which hold the memory of your crashed programs, `/var/log/journal` and the
+  logs of syslog in `/var/log`, and `/media`, where removable drives are
+  mounted. `coredumpctl` and `journalctl` find nothing inside. To use them,
+  pass `-m /var/lib/systemd/coredump -m /var/log/journal`. A log that syslog
+  starts while the sandbox runs, as after a rotation, shows.
 - Each directory under the `hide` key, in the same way. With
   `hide = ["/mnt/ssd/develop"]`, a project there does not see the projects
   next to it. corral refuses a mount or a project in a parent of a hidden
@@ -310,6 +334,9 @@ Hidden:
   to a hidden directory, and to any directory outside the project for a `rw`
   mount or for `-p`. A link that is directly in your home is fine. Name the
   target of the link, or pass `--force`.
+- corral uses its config and the `homes` root on the host, so it refuses a `rw`
+  mount or a project there. The home of the sandbox user itself is fine.
+  `--force` lifts this for `-m` and `-p`.
 - `$XDG_RUNTIME_DIR`, which holds the sockets of the ssh and gpg agents.
 - `/run`, where the system daemons keep their sockets. The sandbox gets an
   empty one with the targets of the links in `/etc`, such as
@@ -323,9 +350,11 @@ Hidden:
   files under the `hide` key. corral covers them with `/dev/null`, also where
   a mount shows them again. Access to the Docker socket is root on the host.
   In a writable mount, the sandbox cannot rename a directory on the way to
-  such a file, because the next start would not find the file. For the same
-  reason corral refuses a `hide` path through a symbolic link that the sandbox
-  can write: use the path that the link leads to.
+  such a file, because the next start would not find the file. This is also so
+  for a directory on the way to a `ro` or `tmp` mount, such as `.git` with
+  `-m ./.git/hooks::ro`. For the same reason corral refuses a `hide` path
+  through a symbolic link that the sandbox can write: use the path that the
+  link leads to.
 - `/var/snap/lxd/common/lxd`, `/var/lib/lxd` and `/var/lib/incus`. LXD and
   Incus keep their sockets there, and a daemon that starts or restarts makes a
   new socket.
@@ -334,7 +363,9 @@ Hidden:
   mounted for backups or a bind of `/run` at `/var/run`. A bind of
   `~/work` at `/srv/work` is hidden too; `-m /srv/work` shows it. corral
   reads the mounts at the start, and does not hide a mount that the host
-  makes later.
+  makes later. It also does not hide a second mount of a disk that is mounted
+  in a hidden directory: with `/data/media` also at `~/media`, only `~/media`
+  is hidden. Add such a path to `hide`.
 - Your environment variables, except the few that
   [Environment variables](#environment-variables) lists. `PATH` entries under
   your real home.
@@ -588,9 +619,18 @@ seccomp filter also refuses the `TIOCSTI` and `TIOCLINUX` ioctls.
   typed. It loses them when another program changes the settings of your
   terminal, as `ssh` does when it asks for a password. corral does not see a
   program that asks without such a change.
+- corral does not see a program that asks at the same time without a pipeline:
+  one of `2> >(program)`, or a parallel job of a script. The sandbox then gets
+  a part of the answer. Do not type a password for another program there.
 - In a pipeline and in the background, corral removes the queries to the
   terminal and the mouse modes from the output, because another program could
-  read the answer. A menu such as `fzf` then starts half a second later.
+  read the answer. A menu such as `fzf` then starts half a second later. The
+  same applies to `setsid corral`.
+- corral does not start when it cannot open the terminal, as after
+  `su USER -c`. Use `su --pty USER -c`.
+- When a program of the pipeline asks for a password while the sandbox has the
+  keys, and the sandbox ends first, your terminal can keep a wrong setting.
+  Type `stty sane`.
 - After a `kill -9` of corral, your terminal stays in raw mode. Type `reset`.
 
 ## Memory and processes
@@ -599,7 +639,10 @@ A sandbox gets at most 80% of the memory, with its `/tmp` and the other
 scratch directories included, and no swap. It gets at most 16384 processes and
 threads. Without these limits, one program in it can stop the whole host. The
 `cryfs` of an [encrypted home](#encrypted-homes) runs outside the sandbox, and
-gets at most 4 GiB of its own.
+gets at most 5 GiB of its own.
+
+When the CPUs are busy, a sandbox gets half the time of another program of
+yours. This does not apply when both limits are `"none"`.
 
 ```toml
 memory_limit = "16G"    # K, M, G or T, a part such as "50%", or "none"
@@ -611,6 +654,10 @@ status 137, and the others go on. At the process limit, a program cannot start
 another one. corral tells the reason when the sandbox exits. Files in `/tmp`
 stay in memory after their program ends, so a full `/tmp` can end the whole
 sandbox.
+
+A program that crashes in the sandbox leaves no core dump, because the host
+would keep its memory on the disk. `coredumpctl` does not list it. To debug a
+crash, run the program under `gdb`.
 
 systemd applies the limits, so they need a systemd session of the user, which
 a container often does not have. There a sandbox starts without the default
@@ -651,13 +698,32 @@ boundary against hostile code.
 - Anything in a sandbox can use the credentials in its home. After
   `gh auth login`, an agent can push and read private repositories.
 - An encrypted home is in clear on the host while a sandbox of the user runs.
+- A file that you redirect to corral is open in the sandbox, and a program can
+  open it again with all the access that you have. It can write to the file of
+  `corral < file`, and read that of `corral >> file`. With `cat file | corral`
+  it gets only the content.
 - A sandbox can fill the disk through its home or a writable mount. Only a
   quota of the filesystem prevents it.
 - The [memory limit](#memory-and-processes) is for each sandbox. Two large ones
-  together can fill the memory.
+  together can fill the memory, and so can one with the default of 80% when the
+  host uses more than the rest. Set `memory_limit` to what the host has free.
+- Some limits of the kernel are for your user and not for the sandbox, such as
+  the number of inotify instances. A sandbox can use them all, and then a
+  `tail -f` or an editor on the host fails until the sandbox ends.
+- A sandbox can break its own home. With a file at `~/.config`, a start with a
+  mount in that directory fails. Start without the mount, or delete the file
+  in `<homes>/NAME`.
+- With each network mode, also `none`, a program can connect to a virtual
+  machine of the host through `AF_VSOCK`, or to the host when corral runs in a
+  virtual machine. The sysctl `net.vsock.child_ns_mode=local` of new kernels
+  closes this for each mode but `host`.
 - With `none` or `--vpn`, a host daemon that the sandbox reaches through a
   unix socket outside `/run` can still send traffic by the host network. Add
   its socket under `hide`.
+- The sandbox sees changes of the host system. When the host replaces
+  `/etc/resolv.conf` with a new file, a running sandbox with `--vpn` loses its
+  own one and reads the name servers of the host. It asks them through the
+  tunnel. Start the sandbox again after such a change.
 - The hostname `corral` does not resolve when `nsswitch.conf` puts `resolve`
   before `files`. Some tools warn.
 

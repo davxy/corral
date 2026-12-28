@@ -7,6 +7,7 @@ import errno
 import fcntl
 import filecmp
 import getpass
+import hashlib
 import ipaddress
 import json
 import math
@@ -15,6 +16,7 @@ import platform
 import pwd
 import random
 import re
+import resource
 import select
 import shlex
 import shutil
@@ -34,8 +36,16 @@ from pathlib import Path
 
 VERSION = "0.1.1"
 
+
+def xdg_directory(name, default):
+    """The XDG specification calls a relative path invalid. The current directory
+    can be a repository, and its config would run commands on the host."""
+    path = Path(os.environ.get(name, ""))
+    return path if path.is_absolute() else Path(default)
+
+
 CWD = Path.cwd().resolve()
-XDG_CONFIG_HOME = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+XDG_CONFIG_HOME = xdg_directory("XDG_CONFIG_HOME", Path.home() / ".config")
 CONFIG_PATH = XDG_CONFIG_HOME / "corral" / "config.toml"
 
 # The keys of one sandbox user, in the section [users.USER] of the config or in
@@ -50,6 +60,8 @@ USER_KEYS = ("network", "vpn", "shell", "mounts", "env", "hide", "wayland", "bac
 # found by walking upward is one the caller may never have read.
 PROJECT_FILE = ".corral.toml"
 PROJECT_KEYS = ("network", "user", "mounts", "env")
+# The TOML parser can need 6000 times the size of the file.
+PROJECT_FILE_LIMIT = 64 * 1024
 
 FORCE_REMEDY = "Pass --force to override."
 PROJECT_REMEDY = f"A '{PROJECT_FILE}' cannot ask for it. Pass the mount as a flag, with --force."
@@ -118,14 +130,20 @@ RESET_BACKGROUND = "\033]111\033\\"
 # host. A large parallel build needs thousands of threads.
 DEFAULT_MEMORY_LIMIT = "80%"
 DEFAULT_PROCESS_LIMIT = 16384
-# To unlock a home, cryfs needs more than 2 GiB for a moment.
-CRYFS_MEMORY_LIMIT = "4G"
+# Each other program of the caller has a weight of 100. It counts only when the CPUs
+# are busy.
+CPU_WEIGHT = 50
+# To unlock a home, cryfs needs a little more than 4 GiB for a moment, on 8 CPUs or more.
+CRYFS_MEMORY_LIMIT = "5G"
 MEMORY_LIMIT_RE = re.compile(r"none|(?:[1-9][0-9]?|100)%|[1-9][0-9]*[KMGT]")
 
 # Session sockets live here. A read-only bind does not stop connect(), so
 # leaving the host's runtime directory in place would hand the sandbox the
 # real ssh and gpg agents.
-RUNTIME_DIR = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
+RUNTIME_DIR = xdg_directory("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+
+# SIGHUP comes when the terminal closes. corral still has to lock an encrypted home.
+END_SIGNALS = {signal.SIGTERM, signal.SIGHUP}
 
 # The kernel follows no more links than this on one path.
 MAX_LINKS = 40
@@ -168,7 +186,10 @@ HIDDEN = (
 
 # The memory of each crashed process, the journal and the removable drives. The
 # caller can read them, and an agent can send them out, as with the home.
-PRIVATE = ("/var/lib/systemd/coredump", "/var/crash", "/var/log/journal", "/media")
+PRIVATE = ("/var/lib/systemd/coredump", "/var/lib/apport/coredump", "/var/crash",
+           "/var/log/journal", "/media")
+# The files of syslog in /var/log, with the old ones, hold the same as the journal.
+SYSLOG_FILES = ("syslog*", "messages*", "auth.log*", "kern.log*", "user.log*", "daemon.log*")
 
 # The first group is what the terminal shows without an answer: colors, cursor
 # moves, erase, character sets, and a few modes. Any other escape can be a query,
@@ -180,8 +201,15 @@ ESCAPE = re.compile(rb"(\x1b\[[\d;:]*[@-MPSTXZ`abdefgmrsu]|\x1b\[\d* q"
                     rb"|\x1b\[\?(?:(?:1|7|12|25|47|104[789]|2004|2026)(?:;(?=\d)|(?=[hl])))+[hl])"
                     rb"|\x1b\[[0-?]*[ -/]*[@-~]|\x1b[]PX^_][^\x07\x1b]*(?:\x07|\x1b\\)?"
                     rb"|\x1b[ -/]*[0-~]?|\x05|\xc2(?![\xa0-\xbf])[\x80-\x9f]?")
+# The bytes that are an escape on their own in an 8-bit terminal.
+EIGHT_BIT_ESCAPES = bytes(range(0x80, 0xa0))
 PARTIAL_ESCAPE = re.compile(rb"(?:\x1b(?:\[[0-?]{0,40}[ -/]{0,4}|[ -/]{0,4}"
                             rb"|[]PX^_][^\x07\x1b]{0,1000}\x1b?)|\xc2)?\Z")
+
+# What a sandbox can leave in xterm: a text on the function keys, which can hold a
+# command, another keyboard, and reports of the mouse and the focus.
+RESET_KEYS = (b"\x1bP0;1|\x1b\\\x1b[?9;1000;1001;1002;1003;1004;1005;1006;1015;1016"
+              b";1050;1051;1052;1053;1060;1061l")
 
 # The start of the answer to a clipboard query: OSC 52, or OSC 5522 in kitty. OSC
 # is 'ESC ]', or one byte that is not a part of a UTF-8 character. After \x9c,
@@ -190,9 +218,17 @@ CLIPBOARD_ANSWER = re.compile(rb"(?:\x1b\]|\xc2\x9d|(?<![\xc2-\xf4])"
                               rb"(?<![\xe0-\xf4][\x80-\x9b\x9d-\xbf])"
                               rb"(?<![\xf0-\xf4][\x80-\xbf][\x80-\x9b\x9d-\xbf])\x9d)5(?:2|522);\Z")
 
+# The terminal sets this flag when it is a UTF-8 terminal. Not every Python has a name
+# for it.
+IUTF8 = getattr(termios, "IUTF8", 0o40000)
+
 # With this flag the terminal is as in raw mode, whatever its other settings say.
 # termios has the name since Python 3.13.
 EXTPROC = getattr(termios, "EXTPROC", 0o200000)
+
+# This request to the leader of a terminal signals the group in its foreground. It takes
+# only SIGINT, SIGQUIT and SIGTSTP.
+TIOCSIG = 0x40045436
 
 # TIOCSTI types into the input of a terminal, and TIOCLINUX pastes the selection
 # of a text console. The sandbox has a terminal of its own, so this is a second
@@ -232,7 +268,7 @@ def ask_confirmation(prompt):
     return input(f"{prompt} [y/N] ").strip().lower() in ("y", "yes")
 
 
-def parse_mount(spec, guest_home, hidden, project_dir, force, remedy=FORCE_REMEDY):
+def parse_mount(spec, home, guest_home, hidden, project_dir, force, remedy=FORCE_REMEDY):
     parts = spec.split(":")
     if not 1 <= len(parts) <= 3:
         raise SystemExit(f"invalid mount '{spec}': expected HOST[:GUEST[:ro|rw|tmp]]")
@@ -255,10 +291,12 @@ def parse_mount(spec, guest_home, hidden, project_dir, force, remedy=FORCE_REMED
     written = typed_cwd() / Path(host).expanduser()
     source = written.resolve()
     if not source.exists():
-        raise SystemExit(f"mount source '{source}' does not exist")
-    guard_path(source, hidden, force, f"refusing to mount '{source}'", remedy)
+        raise SystemExit(f"mount source {quoted(source)} does not exist")
+    guard_path(source, hidden, force, f"refusing to mount {quoted(source)}", remedy)
+    if mode == "rw" and not force:
+        guard_trusted(source, home, f"refusing to mount {quoted(source)} as 'rw'", remedy)
     if not (force or inside_project(source, project_dir)):
-        guard_links(written, source, mode, hidden, f"refusing to mount '{source}'",
+        guard_links(written, source, mode, hidden, f"refusing to mount {quoted(source)}",
                     f"Name the target. {remedy}")
     # GUEST mirrors the host path by default, so a relative reference such as a
     # cargo path dependency on '../core' still resolves inside.
@@ -310,7 +348,7 @@ def read_vpn(path):
     any other is a search domain.
     """
     try:
-        lines = path.read_text().splitlines()
+        lines = path.read_bytes().decode(errors="replace").split("\n")
     except OSError as error:
         raise SystemExit(f"cannot read the VPN config '{path}': {error.strerror}")
     config, addresses, dns, mtu = [], [], [], None
@@ -378,6 +416,30 @@ def guard_path(path, hidden, force, message, remedy=FORCE_REMEDY):
                              f"{remedy}")
 
 
+def config_paths():
+    """What corral reads its config from. Each of them can be a link."""
+    return [CONFIG_PATH.parent, USERS_DIR, CONFIG_PATH, *sorted(USERS_DIR.glob("*.toml"))]
+
+
+def guard_trusted(source, home, message, remedy):
+    """Refuse a writable SOURCE that corral itself trusts.
+
+    A sandbox could add a command to the config, or leave a link in the homes root
+    that the next start, 'encrypt' or 'remove' follows. Its own HOME is writable
+    anyway.
+    """
+    if source == home or home in source.parents:
+        return
+    trusted = [home.parent, XDG_CONFIG_HOME.resolve() / "corral"]
+    trusted += [path.resolve() for path in config_paths()]
+    table = mount_table()
+    for path in trusted + [alias for path in trusted for alias in mount_aliases(path, table)]:
+        # A file in SOURCE is covered; see hidden_paths.
+        holds = source in path.parents and not path.is_file()
+        if holds or source == path or path in source.parents:
+            raise SystemExit(f"{message}: corral trusts what is in {quoted(path)}.\n{remedy}")
+
+
 def followed_links(path):
     """(link, target) for each symbolic link that the kernel follows on PATH."""
     place, names, followed = Path("/"), list(path.parts[1:]), 0
@@ -424,7 +486,7 @@ def guard_links(written, source, mode, hidden, message, remedy):
             continue
         if link.lstat().st_uid == os.getuid():
             hides = f", and corral hides '{reached[0]}'" if reached else ""
-            raise SystemExit(f"{message}: the link '{link}' leads there{hides}.\n"
+            raise SystemExit(f"{message}: the link {quoted(link)} leads there{hides}.\n"
                              f"A sandbox can have made that link. {remedy}")
 
 
@@ -445,8 +507,9 @@ def guard_project_mount(source, hidden_files, hidden_directories, project_dir):
         exposed += [directory for directory in covered_paths(hidden_directories)
                     if directory == source or directory in source.parents]
     if exposed:
-        raise SystemExit(f"refusing to mount '{source}': corral hides '{exposed[0]}'.\n"
-                         f"A '{PROJECT_FILE}' cannot ask for it. Pass the mount as a flag.")
+        raise SystemExit(f"refusing to mount {quoted(source)}: corral hides "
+                         f"{quoted(exposed[0])}.\nA '{PROJECT_FILE}' cannot ask for it. "
+                         f"Pass the mount as a flag.")
 
 
 def guard_project_write(source, project_dir, granted):
@@ -458,8 +521,8 @@ def guard_project_write(source, project_dir, granted):
     if not inside_project(source, project_dir) or any(
             target == source or target in source.parents or source in target.parents
             for target in kept):
-        raise SystemExit(f"refusing to mount '{source}' as 'rw': it is not writable without the "
-                         f"'{PROJECT_FILE}'.\nPass the mount as a flag.")
+        raise SystemExit(f"refusing to mount {quoted(source)} as 'rw': it is not writable "
+                         f"without the '{PROJECT_FILE}'.\nPass the mount as a flag.")
 
 
 def guard_overlays(mounts):
@@ -477,12 +540,13 @@ def guard_overlays(mounts):
     for source in sources:
         for other in sources:
             if source in other.parents:
-                raise SystemExit(f"refusing to overlay '{other}' inside '{source}': "
+                raise SystemExit(f"refusing to overlay {quoted(other)} inside {quoted(source)}: "
                                  f"overlayfs forbids one source under another")
         for point in mounted:
             if source in point.parents:
-                raise SystemExit(f"cannot overlay '{source}': '{point}' is mounted inside it.\n"
-                                 f"overlayfs refuses a lower layer that holds a mount point.")
+                raise SystemExit(f"cannot overlay {quoted(source)}: {quoted(point)} is mounted "
+                                 f"inside it.\noverlayfs refuses a lower layer that holds a "
+                                 f"mount point.")
 
 
 def bwrap_has_overlay():
@@ -504,6 +568,12 @@ def printable(text):
     that does not print. A repository chooses the names of its directories."""
     return "".join(character if character.isprintable() or character in "\n\t"
                    else ascii(character)[1:-1] for character in text)
+
+
+def quoted(path):
+    """PATH for a message. A line feed in it would put its next part on a line of
+    its own, where it reads as a text of corral."""
+    return "'" + str(path).replace("\n", "\\n") + "'"
 
 
 def without_queries(data):
@@ -550,11 +620,15 @@ def encrypted_mark(homes, username):
 
 def is_encrypted(homes, username):
     """Whether the home has a cipher directory. One that lost it would start as
-    a plain home, and the sandbox would write in clear."""
+    a plain home, and the sandbox would write in clear. In one without its config,
+    cryfs would make a new filesystem with whatever passphrase it gets."""
     cipher, mark = cipher_dir(homes, username), encrypted_mark(homes, username)
     if not cipher.is_dir() and mark.exists():
         raise SystemExit(f"the home of '{username}' is encrypted, but '{cipher}' is gone.\n"
                          f"Put it back, or delete '{mark}' to use the home as a plain one.")
+    if cipher.is_dir() and not (cipher / "cryfs.config").exists():
+        raise SystemExit(f"'{cipher}' has no 'cryfs.config', so it is not the encrypted home of "
+                         f"'{username}'.\nIs the disk with its content mounted?")
     return cipher.is_dir()
 
 
@@ -565,9 +639,9 @@ def staging_dir(homes, username):
 
 def make_private(directory):
     """Close DIRECTORY to the other users of the host, because a tool writes its
-    tokens with the umask. An older corral left it open. A filesystem without
-    modes, such as vfat, refuses."""
-    if directory.stat().st_mode & 0o077:
+    tokens with the umask. An older corral left it open, and the sandbox can close
+    its home to the caller. A filesystem without modes, such as vfat, refuses."""
+    if directory.stat().st_mode & 0o777 != 0o700:
         try:
             directory.chmod(0o700)
         except PermissionError as error:
@@ -594,6 +668,10 @@ def lock_home(homes, username, operation, wait=True):
         print(f"Waiting for another corral that works on the home of '{username}'.",
               file=sys.stderr)
         fcntl.flock(lock, operation)
+    # 'remove' deletes the file while others wait for it.
+    if os.fstat(lock).st_nlink == 0:
+        os.close(lock)
+        return lock_home(homes, username, operation, wait)
     return lock
 
 
@@ -601,15 +679,25 @@ def mounted(path):
     return any(point == path for _, _, point in mount_table())
 
 
+def seccomp_filters(status):
+    count = re.search(r"^Seccomp_filters:\t(\d+)", status, re.MULTILINE)
+    return int(count[1]) if count else 0
+
+
 def process_with(program, *arguments):
     """Whether a process of the caller runs PROGRAM and has ARGUMENTS in a row.
     Another user of the host can start a process with any name and arguments, and
-    each process can make its command line as long as its memory."""
+    each process can make its command line as long as its memory. So can a program in
+    a sandbox. It is in a pid namespace below, as bwrap is under pasta, but only the
+    sandbox has the filter of tty_filter, which nothing can remove."""
+    own_filters = seccomp_filters(Path("/proc/self/status").read_text())
     wanted = b"\0" + b"\0".join(os.fsencode(argument) for argument in arguments) + b"\0"
     real_uid = f"\nUid:\t{os.getuid()}\t"
     for status in Path("/proc").glob("[0-9]*/status"):
         try:
-            if real_uid not in status.read_text(errors="replace"):
+            text = status.read_text(errors="replace")
+            sandboxed = seccomp_filters(text) > own_filters and re.search(r"NSpid:\t\d+\t", text)
+            if real_uid not in text or sandboxed:
                 continue
             with open(status.with_name("cmdline"), "rb") as file:
                 cmdline = file.read(CMDLINE_LIMIT)
@@ -629,12 +717,23 @@ def mount_cipher(cipher, mount_point, passphrase, *options):
     """cryfs makes a new filesystem when the cipher directory is empty.
 
     A program in the sandbox can make it take memory. It serves every sandbox of
-    the user, so it gets a limit of its own, where systemd can set one.
+    the user, so it gets a limit of its own, where systemd can set one. A signal to
+    corral waits until the mount is there, because corral then unmounts it.
     """
     scope, _ = scope_command(CRYFS_MEMORY_LIMIT, "none")
-    run = subprocess.run([*(scope or []), *cryfs_command(cipher, mount_point, *options)],
-                         capture_output=True, text=True, input=passphrase + "\n",
-                         env={**os.environ, "XDG_RUNTIME_DIR": str(RUNTIME_DIR)})
+
+    def before_exec():
+        signal.pthread_sigmask(signal.SIG_SETMASK, signals)
+        forbid_core_dumps()
+
+    signals = signal.pthread_sigmask(signal.SIG_BLOCK, END_SIGNALS | {signal.SIGINT})
+    try:
+        run = subprocess.run([*(scope or []), *cryfs_command(cipher, mount_point, *options)],
+                             capture_output=True, text=True, input=passphrase + "\n",
+                             env={**os.environ, "XDG_RUNTIME_DIR": str(RUNTIME_DIR)},
+                             preexec_fn=before_exec)
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, signals)
     # cryfs exits 0 when fuse refuses a mount point that is not empty.
     if run.returncode != 0 or not mounted(mount_point):
         said = (run.stderr.strip() or run.stdout.strip().rpartition("\n")[2]
@@ -648,6 +747,18 @@ def unmount(mount_point):
         raise SystemExit(f"cannot unmount '{mount_point}': {run.stderr.strip()}")
 
 
+def config_command(options, command, *arguments):
+    """Run COMMAND of the config on the host, and return its status and output.
+
+    The current directory can be a repository, and Python or git would load code
+    from it. stdin and stderr stay on the terminal, so that 'pass' can ask for its
+    own passphrase.
+    """
+    run = subprocess.run(["sh", options, command, "sh", *arguments], cwd="/",
+                         stdout=subprocess.PIPE, text=True)
+    return run.returncode, run.stdout.rstrip("\n")
+
+
 def read_passphrase(config, username):
     """From the key command, with the user as its argument, else from the terminal."""
     if "key_command" not in config:
@@ -655,16 +766,18 @@ def read_passphrase(config, username):
     command = config["key_command"]
     if not isinstance(command, str):
         raise SystemExit(f"'key_command' in '{CONFIG_PATH}' must be a string")
-    # stdin and stderr stay on the terminal, so that 'pass' can ask for its
-    # own passphrase.
-    run = subprocess.run(["sh", "-c", command, "sh", username], stdout=subprocess.PIPE, text=True)
-    if run.returncode != 0:
-        raise SystemExit(f"'key_command' in '{CONFIG_PATH}' failed with status {run.returncode}")
-    return run.stdout.rstrip("\n")
+    status, output = config_command("-uc", command, username)
+    if status != 0:
+        raise SystemExit(f"'key_command' in '{CONFIG_PATH}' failed with status {status}")
+    return output
 
 
 def new_passphrase(config, username):
-    passphrase = read_passphrase(config, username)
+    # cryfs reads one line, and ignores the others without a word.
+    passphrase, _, ignored = read_passphrase(config, username).partition("\n")
+    if ignored:
+        print("The passphrase is only the first line of what 'key_command' prints.",
+              file=sys.stderr)
     if not passphrase:
         raise SystemExit("The passphrase is empty.")
     if "key_command" not in config and getpass.getpass("Again: ") != passphrase:
@@ -696,22 +809,47 @@ def mount_home(homes, username, config):
 
 def unlock_home(homes, username, config):
     """The encrypted home, mounted unless it is already. Returns a descriptor
-    that keeps it mounted; see run_and_lock."""
+    that keeps it mounted; see close_home."""
     home = homes / username
     with os.fdopen(lock_home(homes, username, fcntl.LOCK_EX)):
-        if not mounted(home):
-            mount_home(homes, username, config)
-        held = os.open(home, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            if not mounted(home):
+                mount_home(homes, username, config)
+            make_private(home)
+            held = os.open(home, os.O_RDONLY | os.O_DIRECTORY)
+        except BaseException:
+            if mounted(home):
+                subprocess.run(["fusermount", "-u", str(home)], capture_output=True)
+            raise
     # An unmount by hand takes no lock. The sandbox would write in clear.
     if os.fstat(held).st_dev == homes.stat().st_dev:
         raise SystemExit(f"'{home}' was unmounted while the sandbox started; try again.")
     return held
 
 
-def prepare_home(homes, username, config, dry_run):
-    """Create the home, unlock it when it is encrypted, and seed it. Returns the
-    descriptor of unlock_home, or None for a plain home, whose lock stays until
-    corral ends.
+def close_home(homes, username, held):
+    """Unmount the encrypted home, unless another sandbox of the user still uses it.
+
+    The kernel counts the users of each mount on its own, and a sandbox uses
+    the home through a bind of its own, so the unmount on the host would go
+    through under a running sandbox. Each corral holds the host mount open
+    instead, with HELD, and fusermount refuses with 'busy' while any does.
+    """
+    signal.pthread_sigmask(signal.SIG_BLOCK, END_SIGNALS)
+    home = homes / username
+    with os.fdopen(lock_home(homes, username, fcntl.LOCK_EX)):
+        os.close(held)
+        run = subprocess.run(["fusermount", "-u", str(home)], capture_output=True, text=True)
+        if mounted(home) and not process_with("bwrap", "--bind", str(home)):
+            print(f"The home of '{username}' stays unlocked: {run.stderr.strip()}\n"
+                  f"End the program that uses '{home}', then run 'fusermount -u' on it.",
+                  file=sys.stderr)
+
+
+@contextlib.contextmanager
+def sandbox_home(homes, username, config, dry_run):
+    """Create the home, unlock it when it is encrypted, and seed it. The lock of a
+    plain home stays until corral ends.
 
     A dry run mounts nothing, and the seed would then land on the bare mount
     point, which cryfs refuses as not empty from there on.
@@ -722,20 +860,26 @@ def prepare_home(homes, username, config, dry_run):
     if home.is_symlink():
         raise SystemExit(f"'{home}' is a symbolic link; corral does not follow it.")
     if not home.is_dir():
-        home.mkdir(parents=True)
+        home.mkdir(mode=0o700, parents=True)
         print(f"Created '{home}'.", file=sys.stderr)
     make_private(home)
-    held = None
-    if is_encrypted(homes, username):
-        os.close(lock)
-        make_private(cipher)
-        if dry_run:
-            print(shlex.join(cryfs_command(cipher, home)))
-            return None
-        write_generated(encrypted_mark(homes, username), b"")
-        held = unlock_home(homes, username, config)
-    seed_home(home)
-    return held
+    if not is_encrypted(homes, username):
+        seed_home(home)
+        yield
+        return
+    os.close(lock)
+    make_private(cipher)
+    if dry_run:
+        print(shlex.join(cryfs_command(cipher, home)))
+        yield
+        return
+    write_generated(encrypted_mark(homes, username), b"")
+    held = unlock_home(homes, username, config)
+    try:
+        seed_home(home)
+        yield
+    finally:
+        close_home(homes, username, held)
 
 
 def tree_entries(root):
@@ -967,10 +1111,14 @@ def hidden_paths(sources, extra):
     /home, such as /root, and so is XDG_CONFIG_HOME outside the home: the
     corral config in it runs its commands on the host. The homes root outside
     the home holds the credentials of the other sandbox users. Each of them,
-    and each scratch directory, is hidden also where another mount shows it.
+    and each scratch directory, is hidden also where another mount shows it. So is
+    the config where a link leads out of XDG_CONFIG_HOME, such as to ~/dotfiles.
     """
     homes = setting(sources, "homes")[1]
-    specs = (HIDDEN + PRIVATE + ("/home", str(XDG_CONFIG_HOME), homes)
+    linked = [str(path) for path in config_paths()
+              if XDG_CONFIG_HOME.resolve() not in path.resolve().parents]
+    logs = [str(path) for name in SYSLOG_FILES for path in Path("/var/log").glob(name)]
+    specs = (HIDDEN + PRIVATE + ("/home", str(XDG_CONFIG_HOME), homes, *linked, *logs)
              + tuple(config_hide(sources)) + extra)
     paths = [Path(spec).expanduser().resolve() for spec in specs] + real_homes()
     table = mount_table()
@@ -992,9 +1140,9 @@ def hidden_paths(sources, extra):
                 directories.append(path)
         elif owned or os.access(path, os.R_OK) or os.access(path, os.W_OK):
             files.append(path)
-    guarded = list(dict.fromkeys(directories))
+    guarded = list(dict.fromkeys(directories + [RUNTIME_DIR.resolve()]))
     # A tmpfs inside another one would leave its mount point there.
-    directories = [directory for directory in guarded
+    directories = [directory for directory in dict.fromkeys(directories)
                    if not any(other in directory.parents for other in guarded + list(SCRATCH))]
     return list(dict.fromkeys(files)), directories, guarded
 
@@ -1014,35 +1162,38 @@ def run_entries(resolvers):
     return links, [path for path in kept if path.exists()]
 
 
-def file_covers(hidden, source, target, writable=False):
+def file_covers(hidden, source, target, writable=False, inner=()):
     """The binds that keep the files HIDDEN out of a mount of SOURCE at TARGET.
 
     They have to come directly after that mount, because the sandbox can have put
     a link in TARGET, and a mount in between could change where it leads. A
-    WRITABLE mount also gets each directory on the way as a mount of its own. The
-    kernel refuses a rename of those, and after one the next start would not find
-    the file.
+    WRITABLE mount also gets each directory on the way as a mount of its own, and
+    those on the way to a target in INNER. The kernel refuses a rename of a mount
+    point. After one, the next start would not find the file, and the sandbox could
+    put a directory of its own in the place of a read-only one.
     """
     shown = [path.relative_to(source) for path in hidden
              if path == source or source in path.parents]
-    directories = {parent for path in shown for parent in path.parents if parent != Path(".")}
+    directories = {parent for path in shown for parent in path.parents}
+    below = {parent for path in inner for parent in path.relative_to(target).parents}
+    directories |= {path for path in below if (source / path).is_dir()
+                    and (source / path).resolve() == source / path}
     args = []
-    for directory in sorted(directories) if writable else ():
+    for directory in sorted(directories - {Path(".")}) if writable else ():
         args += bind_args(source / directory, target / directory, "rw")
     for path in shown:
         args += ["--ro-bind", "/dev/null", str(target / path)]
     return args
 
 
-def guard_hide_links(sources, writable):
-    """Refuse a 'hide' path through a link that the sandbox can write. It could
-    give the link another target, and the next start would hide only that one."""
-    for spec in config_hide(sources):
-        path = Path(spec).expanduser()
+def guard_hide_links(paths, writable):
+    """Refuse a 'hide' path or a config through a link that the sandbox can write. It
+    could give the link another target, and the next start would use only that one."""
+    for path in paths:
         for link, _ in followed_links(path):
             if any(directory in link.parents for directory in writable):
-                raise SystemExit(f"refusing to hide '{spec}': the sandbox could change the link "
-                                 f"'{link}'.\nPut the path that it stands for under 'hide'. "
+                raise SystemExit(f"refusing to hide '{path}': the sandbox could change the link "
+                                 f"'{link}'.\nUse the path that it stands for. "
                                  f"Now that is '{path.resolve()}'.")
 
 
@@ -1202,7 +1353,8 @@ def scope_command(memory, processes):
     # argument. Without Delegate, it ends the whole sandbox when the kernel ends
     # one program at the memory limit.
     command = ["systemd-run", "--user", "--scope", "--quiet", "--collect",
-               "--description=corral", "--property=Delegate=memory pids"]
+               "--description=corral", "--property=Delegate=memory pids",
+               f"--property=CPUWeight={CPU_WEIGHT}"]
     if memory != "none":
         command += [f"--property=MemoryMax={memory}", "--property=MemorySwapMax=0"]
     if processes != "none":
@@ -1290,21 +1442,25 @@ def build_command(sources, project, args, username):
     hidden_files, hidden_directories, guarded = hidden_paths(sources, extra)
     shell = choose_shell(sources, hidden_directories)
     guest_home = Path("/home").resolve() / username
+    homes = Path(setting(sources, "homes")[1]).expanduser()
+    home = homes / username
+    own_home = homes.resolve() / username
 
     project_dir = CWD if args.project else None
     if project_dir:
-        message = f"refusing '{project_dir}' as the project"
+        message = f"refusing {quoted(project_dir)} as the project"
         guard_path(project_dir, guarded, args.force, message)
         if not args.force:
+            guard_trusted(project_dir, own_home, message, FORCE_REMEDY)
             guard_links(typed_cwd(), project_dir, "rw", guarded, message,
                         f"Go there with 'cd -P .'. {FORCE_REMEDY}")
-    project_mounts = [parse_mount(spec, guest_home, hidden_directories, project_dir, False,
-                                  PROJECT_REMEDY)
+    project_mounts = [parse_mount(spec, own_home, guest_home, hidden_directories, project_dir,
+                                  False, PROJECT_REMEDY)
                       for spec in project.get("mounts", [])]
-    config = [parse_mount(spec, guest_home, guarded, project_dir, False,
+    config = [parse_mount(spec, own_home, guest_home, guarded, project_dir, False,
                           CONFIG_REMEDY.format(label))
               for label, spec in config_mounts(sources)]
-    flags = [parse_mount(spec, guest_home, guarded, project_dir, args.force)
+    flags = [parse_mount(spec, own_home, guest_home, guarded, project_dir, args.force)
              for spec in args.mount]
     for source, _, mode in project_mounts:
         guard_project_mount(source, hidden_files, hidden_directories, project_dir)
@@ -1321,13 +1477,12 @@ def build_command(sources, project, args, username):
         mounts.append((socket_path.resolve(), socket_path, "ro"))
         variables.append(("WAYLAND_DISPLAY", display))
 
-    homes = Path(setting(sources, "homes")[1]).expanduser()
-    home = homes / username
     generated = make_generated_dir(homes, username)
     writable = [home.resolve()] + [source for source, _, mode in mounts if mode == "rw"]
     if project_dir and all(target != project_dir or mode == "rw" for _, target, mode in mounts):
         writable.append(project_dir)
-    guard_hide_links(sources, writable)
+    hidden_by_config = [Path(spec).expanduser() for spec in config_hide(sources)]
+    guard_hide_links(hidden_by_config + ([] if args.force else config_paths()), writable)
 
     # A hidden directory, '/home' included, is replaced wholesale, which means
     # every later bind under it has to come after this one.
@@ -1341,8 +1496,14 @@ def build_command(sources, project, args, username):
     # be laid down, since bwrap creates a mount point in a tmpfs by itself.
     # Nor under the project: that is writable, so bwrap creates the mount
     # point there, and it stays on the host.
+    #
+    # A mount inside another one comes after it, in whatever order the caller
+    # gives them, or the outer one would cover it. The project usually lives under
+    # a directory that a tmpfs has just emptied. On one target, the last one wins.
+    layers = [(project_dir, project_dir, "rw")] if project_dir else []
+    layers = sorted(layers + mounts, key=lambda layer: len(layer[1].parts))
     scaffolding = []
-    for _, target, _ in mounts:
+    for _, target, _ in layers:
         if not inside_project(target, project_dir):
             scaffolding += scaffold(target, tmpfs_roots)
 
@@ -1370,42 +1531,25 @@ def build_command(sources, project, args, username):
     command += ["--bind", str(home), str(guest_home)]
     command += file_covers(hidden_files, home.resolve(), guest_home, writable=True)
 
-    binds = [(source, target, mode) for source, target, mode in mounts if mode != "tmp"]
-    for source, target, mode in binds:
-        if not inside_project(target, project_dir):
-            command += bind_args(source, target, mode)
-            command += file_covers(hidden_files, source, target, mode == "rw")
-
-    # Last of the binds, because the project usually lives under a directory
-    # that one of the tmpfs mounts above has just emptied.
-    if project_dir:
-        command += bind_args(project_dir, project_dir, "rw")
-        command += file_covers(hidden_files, project_dir, project_dir, writable=True)
-
-    # Except for a bind inside the project, which that bind would cover.
-    # '-m .::ro' is the project itself, read only.
-    for source, target, mode in binds:
-        if inside_project(target, project_dir):
-            command += bind_args(source, target, mode)
-            command += file_covers(hidden_files, source, target, mode == "rw")
-
-    # After every bind, because an overlay has to sit on top of whatever holds
-    # its target. An overlay on a directory inside the project needs the
-    # project bound first, or that bind covers it and the writes it was asked
-    # to throw away reach the host instead.
-    for source, target, mode in mounts:
+    for source, target, mode in layers:
         if mode == "tmp":
             command += ["--overlay-src", Pinned(source), "--tmp-overlay", str(target)]
-            command += file_covers(hidden_files, source, target)
+        else:
+            command += bind_args(source, target, mode)
+        inner = [other for _, other, other_mode in layers
+                 if other_mode != "rw" and target in other.parents]
+        command += file_covers(hidden_files, source, target, mode == "rw", inner)
 
-    # After the overlays in turn: '-m /etc::tmp' would otherwise bury these two
+    # After the mounts in turn: '-m /etc::tmp' would otherwise bury these two
     # and the sandbox would answer getpwuid() with the caller's host entry.
     for guest, path in generated_etc(generated, username, guest_home, shell).items():
         command += ["--ro-bind", str(path), guest]
     if vpn:
         # On the link target, because bwrap cannot mount on a link, and
-        # /etc/resolv.conf is one under systemd-resolved.
-        resolv_path = generated / "resolv.conf"
+        # /etc/resolv.conf is one under systemd-resolved. Another start of the
+        # user can have another tunnel, so the file is named after its content.
+        digest = hashlib.sha256(resolv.encode()).hexdigest()[:16]
+        resolv_path = generated / f"resolv-{digest}.conf"
         write_generated(resolv_path, resolv.encode())
         command += ["--ro-bind", str(resolv_path), str(Path("/etc/resolv.conf").resolve())]
 
@@ -1636,10 +1780,10 @@ def bwrap_helper(pins, command):
         try:
             descriptor = os.open(source, os.O_PATH)
         except OSError as error:
-            raise SystemExit(f"cannot mount '{source}': {error.strerror}")
+            raise SystemExit(f"cannot mount {quoted(source)}: {error.strerror}")
         opened = os.readlink(f"/proc/self/fd/{descriptor}")
         if opened != source:
-            raise SystemExit(f"refusing to mount '{source}': it changed after the check, "
+            raise SystemExit(f"refusing to mount {quoted(source)}: it changed after the check, "
                              f"and is now '{opened}'")
         os.set_inheritable(descriptor, True)
         if command[index - 1] == "--overlay-src":
@@ -1662,9 +1806,19 @@ def bwrap_helper(pins, command):
     os.execvpe(command[0], [command[0], "--args", str(memfd), *command[1:]], launch)
 
 
-def die_with_parent():
+def die_with_parent(parent):
     PR_SET_PDEATHSIG = 1
     ctypes.CDLL(None, use_errno=True).prctl(PR_SET_PDEATHSIG, signal.SIGKILL)
+    # The kernel sends no signal for a parent that died before this.
+    if os.getppid() != parent:
+        os._exit(1)
+
+
+def forbid_core_dumps():
+    """The host would keep the memory of a crashed program, also with the content of
+    an encrypted home in it. With a limit of 0 the kernel still gives a crash to a
+    program of the host, such as systemd-coredump, and with 1 it does not."""
+    resource.setrlimit(resource.RLIMIT_CORE, (1, 1))
 
 
 def kill_children(parent):
@@ -1704,48 +1858,57 @@ def kill_with_corral(child):
     return reaper
 
 
-def end_on_sigterm():
-    """Make SIGTERM raise SystemExit, so that the work after the exit still runs.
+def end_on_signals():
+    """Make each of END_SIGNALS raise SystemExit, so that the work after the exit
+    still runs. The first one blocks them, because a second one would stop that
+    work. 'nohup' ignores SIGHUP, and that stays."""
+    def terminate(signum, _):
+        signal.pthread_sigmask(signal.SIG_BLOCK, END_SIGNALS)
+        sys.exit(128 + signum)
 
-    It stays blocked until the caller unblocks it, because before that nothing
-    would kill the child, and again after the first one, because a second one
-    would stop the work after the exit.
-    """
-    def terminate(*_):
-        signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
-        sys.exit(128 + signal.SIGTERM)
-
-    signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
-    signal.signal(signal.SIGTERM, terminate)
+    for signum in END_SIGNALS:
+        if signal.getsignal(signum) != signal.SIG_IGN:
+            signal.signal(signum, terminate)
 
 
 def run_and_wait(command, carried, terminal=None):
     """Run the sandbox and wait for it, so that work after the exit has a process.
 
-    Ctrl-C can reach this process too. The command handles it; corral only
-    waits. A Python handler rather than SIG_IGN, because an ignored signal
-    survives exec and the command would start deaf to Ctrl-C. The child takes
-    SIGKILL when corral dies. At SIGTERM the child and its children are killed.
+    The command gets a group of its own, because a program in the sandbox can signal
+    its group, also outside the pid namespace. So corral passes a SIGINT to its own
+    group on, and waits. A Python handler rather than SIG_IGN, because an ignored
+    signal survives exec and the command would start deaf to Ctrl-C. The child takes
+    SIGKILL when corral dies. At END_SIGNALS the child and its children are killed.
     corral waits for the process of kill_with_corral too: it holds the
     descriptors of corral, and one of them keeps an encrypted home busy.
 
-    With TERMINAL, this process leads its session, and the command gets a group
-    of its own: the kernel ignores Ctrl-Z in a group whose parent is in another
+    With TERMINAL, this process leads its session, and the terminal signals the
+    command: the kernel ignores Ctrl-Z in a group whose parent is in another
     session. When the command stops, this process stops too, and corral sees it.
     """
+    corral, child = os.getpid(), None
+
     def before_exec():
-        die_with_parent()
+        die_with_parent(corral)
+        forbid_core_dumps()
+        os.setpgid(0, 0)
         if terminal is not None:
-            os.setpgid(0, 0)
             signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTTOU})
             os.tcsetpgrp(terminal, os.getpid())
             signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTTOU})
-        signal.signal(signal.SIGTERM, signal.SIG_DFL)
-        signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})
+        for signum in END_SIGNALS:
+            if signal.getsignal(signum) != signal.SIG_IGN:
+                signal.signal(signum, signal.SIG_DFL)
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, END_SIGNALS)
+
+    def pass_on(signum, _):
+        if terminal is None and child is not None and child.returncode is None:
+            os.killpg(child.pid, signum)
 
     for signum in (signal.SIGINT, signal.SIGQUIT):
-        signal.signal(signum, lambda *_: None)
-    end_on_sigterm()
+        signal.signal(signum, pass_on)
+    # Before the child is there, nothing would kill it.
+    signal.pthread_sigmask(signal.SIG_BLOCK, END_SIGNALS)
     # bwrap is pid 1 of the sandbox, and /proc/1/environ shows what it got from
     # execve, whatever --clearenv does after. PATH lets each step find the next.
     launch = {**launch_env(), **carried}
@@ -1758,14 +1921,16 @@ def run_and_wait(command, carried, terminal=None):
     with subprocess.Popen(command, env=launch, preexec_fn=before_exec) as child:
         reaper = kill_with_corral(child.pid) if uses_pasta else None
         try:
-            signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})
+            signal.pthread_sigmask(signal.SIG_UNBLOCK, END_SIGNALS)
             while terminal is not None:
                 changed = os.waitid(os.P_PGID, child.pid, os.WSTOPPED | os.WEXITED | os.WNOWAIT)
                 if changed.si_code != os.CLD_STOPPED:
                     break
-                os.waitid(os.P_PID, changed.si_pid, os.WSTOPPED)
-                os.kill(os.getpid(), signal.SIGSTOP)
-                os.killpg(child.pid, signal.SIGCONT)
+                # A program can let the group go on, and end it, before this.
+                with contextlib.suppress(ChildProcessError):
+                    if os.waitid(os.P_PID, changed.si_pid, os.WSTOPPED | os.WNOHANG):
+                        os.kill(os.getpid(), signal.SIGSTOP)
+                        os.killpg(child.pid, signal.SIGCONT)
             os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)
             if limited:
                 report_limits(child.pid)
@@ -1785,12 +1950,17 @@ def run_and_wait(command, carried, terminal=None):
 
 def caller_terminal():
     """A path that opens the terminal of the caller, or None without one. The
-    command can open /dev/tty also when nothing else leads to the terminal."""
+    command can open /dev/tty also when nothing else leads to the terminal. Of a
+    terminal that does not open, the sandbox would get the one of the caller."""
     descriptors = [f"/proc/self/fd/{number}" for number in range(3) if os.isatty(number)]
     for path in ["/dev/tty", *descriptors]:
         with contextlib.suppress(OSError):
             os.close(os.open(path, os.O_WRONLY | os.O_NOCTTY))
             return path
+    if descriptors:
+        raise SystemExit("cannot open the terminal, so the sandbox would share it. It belongs to "
+                         "another user, as after 'su USER -c'.\nUse 'su --pty USER -c', or give "
+                         "corral no terminal as stdin, stdout and stderr.")
     return None
 
 
@@ -1819,11 +1989,15 @@ class TerminalRelay:
         self.typed = b""
         self.in_clipboard = False
         self.queried = False
-        self.pipeline = not (os.isatty(0) and os.isatty(1))
+        self.pipeline = not (os.isatty(0) and os.isatty(1) and self.controlled())
         self.line_waits = False
         self.left = False
-        self.next_look = 0
-        termios.tcsetattr(self.follower, termios.TCSANOW, termios.tcgetattr(self.display))
+        self.next_look = self.next_mode = 0
+        settings = termios.tcgetattr(self.display)
+        encoding = [os.environ.get(name) for name in ("LC_ALL", "LC_CTYPE", "LANG")]
+        encoding = next(filter(None, encoding), "UTF-8")
+        self.eight_bit = not (settings[0] & IUTF8 or re.search("utf-?8", encoding, re.IGNORECASE))
+        termios.tcsetattr(self.follower, termios.TCSANOW, settings)
         self.first_settings = termios.tcgetattr(self.follower)
         self.copy_size()
 
@@ -1833,17 +2007,23 @@ class TerminalRelay:
             fcntl.ioctl(self.leader, termios.TIOCSWINSZ, size)
 
     def pass_signal(self, signum, _):
-        """Give a signal to what runs in the foreground of the sandbox."""
+        """Give a signal to what runs in the foreground of the sandbox. The kernel
+        does it, because another group can have the number of one that ended."""
         with contextlib.suppress(OSError):
-            group = os.tcgetpgrp(self.leader)
-            if group > 0:
-                os.killpg(group, signum)
+            fcntl.ioctl(self.leader, TIOCSIG, signum)
+
+    def controlled(self):
+        """Whether this is the controlling terminal. Any other one, as with 'setsid',
+        can be in use by a shell, so corral takes it for one of a pipeline."""
+        try:
+            return os.tcgetpgrp(self.display) > 0
+        except OSError as error:
+            return error.errno != errno.ENOTTY
 
     def in_foreground(self):
         try:
             return os.tcgetpgrp(self.display) == os.getpgrp()
         except OSError as error:
-            # ENOTTY: not the controlling terminal, so no shell takes it back.
             return error.errno == errno.ENOTTY
 
     def for_sandbox(self, keys, settings):
@@ -1909,9 +2089,10 @@ class TerminalRelay:
         with contextlib.suppress(BlockingIOError):
             while self.saved[3] & termios.ICANON:
                 line = os.read(self.keys, self.CHUNK)
-                self.pending += line or self.saved[6][termios.VEOF]
                 if not line:
+                    self.pending += self.saved[6][termios.VEOF]
                     return
+                self.pending += self.without_clipboard(line)
 
     def give_keys_back(self):
         if self.keys is not None and self.pipeline:
@@ -1928,7 +2109,7 @@ class TerminalRelay:
         self.keys = None
 
     def discard_answers(self):
-        """Read the answers of the terminal to what the sandbox asked.
+        """Reset the keys, and read the answers of the terminal to what the sandbox asked.
 
         A terminal answers in order, but over a network it takes a moment. So
         corral asks for the position of the cursor at some places, and all that
@@ -1943,7 +2124,7 @@ class TerminalRelay:
         count = math.ceil(64 / math.log2(max(rows * columns, 2)))
         places = [f"{random.randint(1, rows)};{random.randint(1, columns)}" for _ in range(count)]
         asked = "".join(f"\x1b[{place}H\x1b[6n" for place in places)
-        self.write(f"\x1b\\\x1b7\x1b[?6l{asked}\x1b8".encode())
+        self.write(RESET_KEYS + f"\x1b\\\x1b7\x1b[?6l{asked}\x1b8".encode())
         last = "".join(f"\x1b[{place}R" for place in places).encode()
         answers = b""
         while last not in answers and select.select([self.keys], [], [], self.SILENCE)[0]:
@@ -1973,8 +2154,11 @@ class TerminalRelay:
             return True
         except OSError:
             return False
+        if self.eight_bit:
+            data = data.translate(None, EIGHT_BIT_ESCAPES)
         data, self.partial = self.partial + data, b""
-        if self.keys is None or self.pipeline:
+        # After SIGSTOP and 'bg', corral has the keys in the background.
+        if self.keys is None or self.pipeline or not self.in_foreground():
             # Another program can read the terminal, and would get the answer.
             self.partial = PARTIAL_ESCAPE.search(data)[0]
             data = without_queries(data.removesuffix(self.partial))
@@ -1987,10 +2171,15 @@ class TerminalRelay:
 
     def copy_output_mode(self):
         """The other programs of the pipeline write to the terminal too, and in
-        raw mode a line of them would start where the last one ended."""
+        raw mode a line of them would start where the last one ended. A change that
+        another program makes at the same moment, such as no echo for a password, is
+        lost, so the sandbox can cause it ten times in a moment, and then only at
+        intervals."""
         mode = termios.tcgetattr(self.leader)[1]
         settings = termios.tcgetattr(self.display)
-        if settings[1] != mode:
+        now = time.monotonic()
+        if settings[1] != mode and now >= self.next_mode:
+            self.next_mode = max(self.next_mode, now - 10 * self.LOOK) + self.LOOK
             settings[1] = mode
             termios.tcsetattr(self.display, termios.TCSANOW, settings)
 
@@ -2083,11 +2272,11 @@ class TerminalRelay:
                 self.write_pending()
 
 
-def lead_session(command, carried, relay):
+def lead_session(command, carried, relay, corral):
     """Run the sandbox on its own terminal, in a new session. Never returns."""
     status = 1
     try:
-        die_with_parent()
+        die_with_parent(corral)
         os.close(relay.leader)
         os.setsid()
         fcntl.ioctl(relay.follower, termios.TIOCSCTTY, 0)
@@ -2110,40 +2299,25 @@ def run_sandbox(command, carried):
     path = caller_terminal()
     if path is None:
         return run_and_wait(command, carried)
-    end_on_sigterm()
+    signal.pthread_sigmask(signal.SIG_BLOCK, END_SIGNALS)
     relay = TerminalRelay(path)
-    session = os.fork()
+    corral, session = os.getpid(), os.fork()
     if session == 0:
-        lead_session(command, carried, relay)
+        lead_session(command, carried, relay, corral)
+    # Not its pid, which another process can have after the relay waited for it.
+    process = os.pidfd_open(session)
     os.close(relay.follower)
     try:
-        signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, END_SIGNALS)
         return relay.run(session)
     except BaseException:
         with contextlib.suppress(ProcessLookupError, ChildProcessError):
-            os.kill(session, signal.SIGTERM)
-            os.kill(session, signal.SIGCONT)
+            signal.pidfd_send_signal(process, signal.SIGTERM)
+            signal.pidfd_send_signal(process, signal.SIGCONT)
             os.waitpid(session, 0)
         raise
     finally:
         relay.give_keys_back()
-
-
-def run_and_lock(command, carried, homes, username, held):
-    """Run the sandbox, then lock the home unless another sandbox of the user
-    still uses it.
-
-    The kernel counts the users of each mount on its own, and a sandbox uses
-    the home through a bind of its own, so the unmount on the host would go
-    through under a running sandbox. Each corral holds the host mount open
-    instead, with HELD, and fusermount refuses with 'busy' while any does.
-    """
-    try:
-        return run_sandbox(command, carried)
-    finally:
-        with os.fdopen(lock_home(homes, username, fcntl.LOCK_EX)):
-            os.close(held)
-            subprocess.run(["fusermount", "-u", str(homes / username)], capture_output=True)
 
 
 def disk_usage(root):
@@ -2281,7 +2455,7 @@ def encrypt_home(rest):
                          f"'{homes}' has {format_size(free)} free.\n"
                          f"A sparse file and each hard link count with their full size.")
     passphrase = new_passphrase(config, username)
-    home.mkdir(parents=True, exist_ok=True)
+    home.mkdir(mode=0o700, parents=True, exist_ok=True)
     cipher.mkdir(mode=0o700)
     staging.mkdir(mode=0o700)
     try:
@@ -2405,10 +2579,12 @@ def check_host(rest):
         raise SystemExit(1)
 
 
-def read_table(path, label):
+def read_table(data, label):
+    # Text mode would make a line end of a carriage return, which hides a line on
+    # a terminal and which TOML refuses.
     try:
-        return tomllib.loads(path.read_text())
-    except tomllib.TOMLDecodeError as error:
+        return tomllib.loads(data.decode())
+    except (tomllib.TOMLDecodeError, UnicodeDecodeError) as error:
         raise SystemExit(f"malformed {label}: {error}")
 
 
@@ -2416,7 +2592,14 @@ def read_project():
     path = CWD / PROJECT_FILE
     if not path.is_file():
         return {}
-    project = read_table(path, f"'{PROJECT_FILE}'")
+    with open(path, "rb") as file:
+        # A link can lead to a file that corral hides from the sandbox.
+        if not inside_project(Path(os.readlink(f"/proc/self/fd/{file.fileno()}")), CWD):
+            raise SystemExit(f"refusing '{PROJECT_FILE}': it is a link out of the project")
+        data = file.read(PROJECT_FILE_LIMIT + 1)
+    if len(data) > PROJECT_FILE_LIMIT:
+        raise SystemExit(f"refusing '{PROJECT_FILE}': it is larger than {PROJECT_FILE_LIMIT} bytes")
+    project = read_table(data, f"'{PROJECT_FILE}'")
     # The file and its refusals print on the terminal, where an escape, a
     # carriage return or a right-to-left override can hide a mount.
     for key, value in project.items():
@@ -2463,7 +2646,8 @@ def project_flags(project, args):
 
     A flag replaces the file's network or user, and drops the file's entry for
     the same variable. Mounts add up: the flag's is emitted after the file's,
-    so it covers the file's when both name one target.
+    so it covers the file's when both name one target. A mount through a link
+    shows where the link leads.
     """
     flags = []
     if "network" in project and not args.net:
@@ -2471,7 +2655,11 @@ def project_flags(project, args):
     if "user" in project and not args.user:
         flags += ["-u", project["user"]]
     for spec in project.get("mounts", []):
-        flags += ["-m", spec]
+        host, separator, rest = spec.partition(":")
+        written = CWD / Path(host).expanduser()
+        if Path(os.path.normpath(written)) != written.resolve():
+            host = str(written.resolve())
+        flags += ["-m", host + separator + rest]
     for spec in project_env(project, args):
         flags += ["-e", spec]
     return flags
@@ -2560,7 +2748,7 @@ def config_flags(sources, project, args):
 def load_config():
     config = {}
     if CONFIG_PATH.exists():
-        config = read_table(CONFIG_PATH, f"config '{CONFIG_PATH}'")
+        config = read_table(CONFIG_PATH.read_bytes(), f"config '{CONFIG_PATH}'")
     return {"homes": DEFAULT_HOMES, **config}
 
 
@@ -2574,7 +2762,7 @@ def user_sources(config, username):
         sources.append((f"{CONFIG_PATH} [users.{username}]", users[username]))
     path = USERS_DIR / f"{username}.toml"
     if path.exists():
-        sources.append((path, read_table(path, f"config '{path}'")))
+        sources.append((path, read_table(path.read_bytes(), f"config '{path}'")))
     for label, table in sources:
         if not isinstance(table, dict):
             raise SystemExit(f"'{label}' must be a table")
@@ -2586,13 +2774,10 @@ def user_sources(config, username):
 
 
 def run_command(command, key, label):
-    # stdin and stderr stay on the terminal, so that 'pass' can ask for the
-    # passphrase.
-    result = subprocess.run(["sh", "-c", command], stdout=subprocess.PIPE, text=True)
-    if result.returncode != 0:
-        raise SystemExit(f"'$({command})' for '{key}' in '{label}' failed "
-                         f"with status {result.returncode}")
-    return result.stdout.rstrip("\n")
+    status, output = config_command("-c", command)
+    if status != 0:
+        raise SystemExit(f"'$({command})' for '{key}' in '{label}' failed with status {status}")
+    return output
 
 
 def host_variable(name, key, label):
@@ -2651,13 +2836,16 @@ def expand_table(table, label):
     """TABLE with every value expanded, but not the values of a table in it.
 
     The text as written stays in TABLE, because that is what goes onto the
-    terminal.
+    terminal. The shell itself expands the key command: from here, a secret would
+    be on its command line, which every user of the host can read.
     """
     expanded = {}
     for key, value in table.items():
         if isinstance(value, list):
             expanded[key] = [expand(item, key, label) if isinstance(item, str) else item
                              for item in value]
+        elif isinstance(value, str) and key == "key_command":
+            expanded[key] = value.replace("$$", "$")
         elif isinstance(value, str):
             expanded[key] = expand(value, key, label)
         else:
@@ -2688,6 +2876,7 @@ def main():
     if sys.argv[1:2] == [BWRAP_HELPER]:
         bwrap_helper(sys.argv[2], sys.argv[3:])
 
+    end_on_signals()
     parser = argparse.ArgumentParser(
         prog="corral",
         # Spelled out because argparse renders a trailing REMAINDER as a bare
@@ -2716,7 +2905,8 @@ def main():
                              "writes that the host never sees; with -p, '.' is the "
                              "project itself")
     parser.add_argument("-e", "--env", action="append", default=[], metavar="NAME[=VALUE]",
-                        help="set a variable, or forward the host's value")
+                        help="set a variable, or forward the host's value; other users of "
+                             "the host can read a VALUE on the command line")
     parser.add_argument("-n", "--net", choices=NETWORKS, help="network mode for this run")
     parser.add_argument("--vpn", metavar="FILE",
                         help="send all traffic through the WireGuard tunnel of this wg-quick "
@@ -2768,26 +2958,25 @@ def main():
     command = limits + command
     background = chosen_background(sources)
     homes = Path(settings["homes"]).expanduser()
-    held = prepare_home(homes, username, settings, args.dry_run)
-    for label, flags in config_flags([(CONFIG_PATH, config)] + users, project, args):
-        print(f"{label}: {shlex.join(flags)}", file=sys.stderr)
-    flags = project_flags(project, args)
-    if flags:
-        print(f"{PROJECT_FILE}: {shlex.join(flags)}", file=sys.stderr)
-    if args.dry_run:
-        print(printable(shlex.join(["env", *(f"{name}={value}" for name, value in carried.items()),
-                                    *command])))
-        return
-    tinted = background is not None and sys.stderr.isatty()
-    if tinted:
-        print(SET_BACKGROUND.format(background), end="", file=sys.stderr, flush=True)
-    try:
-        if held is not None:
-            raise SystemExit(run_and_lock(command, carried, homes, username, held))
-        raise SystemExit(run_sandbox(command, carried))
-    finally:
+    with sandbox_home(homes, username, settings, args.dry_run):
+        for label, flags in config_flags([(CONFIG_PATH, config)] + users, project, args):
+            print(f"{label}: {shlex.join(flags)}", file=sys.stderr)
+        flags = project_flags(project, args)
+        if flags:
+            line = printable(shlex.join(flags)).replace("\n", "\\n")
+            print(f"{PROJECT_FILE}: {line}", file=sys.stderr)
+        if args.dry_run:
+            environment = [f"{name}={value}" for name, value in carried.items()]
+            print(printable(shlex.join(["env", *environment, *command])))
+            return
+        tinted = background is not None and sys.stderr.isatty()
         if tinted:
-            print(RESET_BACKGROUND, end="", file=sys.stderr, flush=True)
+            print(SET_BACKGROUND.format(background), end="", file=sys.stderr, flush=True)
+        try:
+            raise SystemExit(run_sandbox(command, carried))
+        finally:
+            if tinted:
+                print(RESET_BACKGROUND, end="", file=sys.stderr, flush=True)
 
 
 if __name__ == "__main__":

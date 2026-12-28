@@ -99,6 +99,17 @@ corral_err() {
 
 py() { probe "$PROJECT" "python3 -c '$1'" "${@:2}"; }
 
+# harness CODE - run Python CODE with the names of corral, for a moment
+# that no program can hit from outside.
+harness() {
+    python3 - "$CORRAL_BIN" "$1" "$TMP/homes" 2>&1 <<'EOF'
+import sys
+corral = {"__name__": "corral", "__file__": sys.argv[1]}
+exec(open(sys.argv[1]).read(), corral)
+exec(sys.argv[2], corral)
+EOF
+}
+
 # has_submount DIR - true when a mount point sits inside DIR. overlayfs refuses
 # such a directory as a lower layer, so the tests that overlay a system
 # directory only mean something on a host where it has none.
@@ -808,6 +819,58 @@ elif case == "complete":
     terminal.expect("ready")
     time.sleep(1.5)
     print(terminal.expect(r"18000\r*\n(.*?)over")[1])
+elif case == "eight-bit":
+    # The byte that starts an escape in an 8-bit terminal is a part of characters in
+    # UTF-8, so only the terminal decides. This one says that it is no UTF-8 terminal.
+    terminal.run(f"LC_ALL=C {corral} printf 'a\\2336n\\342\\220\\2336nasked'; echo")
+    print(ascii(terminal.expect(r"a\S*asked")[0]))
+elif case == "no-locale":
+    # A container often has no locale, and its terminal does not say that it is UTF-8.
+    terminal.run(f"env -u LC_ALL -u LC_CTYPE -u LANG {corral} printf '\\342\\224\\200asked'; echo")
+    print(ascii(terminal.expect(r"\S*asked")[0]))
+elif case == "function-keys":
+    # xterm can put a text on a function key, and with it a command for the shell.
+    terminal.run(f"{corral} printf '\\033P1;1|23/6c730d\\033\\\\\\033[?1061h\\033[?1003hasked'")
+    print(ascii(terminal.expect(r"asked(.*?)READY> ")[1].split("\x1b7")[0]))
+elif case == "setsid":
+    # The shell does not wait for this one, and both have the terminal.
+    terminal.run(f"setsid {corral} sh -c 'sleep 0.5; printf \"\\033[6n\\033[21tasked\"; sleep 1'")
+    terminal.expect("READY> ")
+    print(ascii(terminal.expect(r"\S*asked")[0]))
+    terminal.type("echo shell-$((40 + 2))\n")
+    print(terminal.expect("(shell-42)")[1])
+elif case == "setsid-input":
+    terminal.run(f"setsid -w {corral} sh -c 'echo ready; read -r line; echo \"got $line.\"'")
+    terminal.expect("ready")
+    terminal.type("hello\n")
+    print(terminal.expect(r"got (\w*)\.")[1])
+elif case == "frozen":
+    # Nothing can handle SIGSTOP, so corral still has the keys when 'bg' lets it go on.
+    terminal.run(f"(exec {corral} sh -c 'echo ready; sleep 1.5; printf \"\\033[6n\\033[21task%s\" ed')")
+    terminal.expect("ready")
+    terminal.signal_corral(signal.SIGSTOP)
+    terminal.expect("Stopped.*?READY> ")
+    terminal.run("bg")
+    print(ascii(terminal.expect(r"\S*asked")[0]))
+elif case == "closed-device":
+    # As with 'su USER -c': the terminal belongs to another user.
+    terminal.run(f"device=$(tty); chmod 0 $device; setsid -w {corral} echo started; chmod 620 $device; echo end")
+    print(terminal.expect(r"(.*)end\r")[1].replace("\r", "").strip())
+elif case == "outlived-password":
+    # The sandbox has the keys when the question comes, and ends before the answer.
+    code = """import time, tty
+terminal = open("/dev/tty", "rb+", buffering=0)
+tty.setraw(terminal)
+time.sleep(2.2)"""
+    terminal.run(f"{corral} {python(code)} | sh -c 'sleep 1.2; "
+                 "stty -echo < /dev/tty; echo asks; cat; stty -a < /dev/tty; echo ended; "
+                 "read -r word < /dev/tty; stty echo < /dev/tty; echo \"word $word.\"'; stty -a")
+    terminal.expect("asks")
+    print(*terminal.expect(r"(-?icanon).*?(-?echo) .*?(-?extproc)").groups())
+    terminal.expect("ended")
+    terminal.type("secret\r")
+    print(terminal.expect(r"word (\w*)\.")[1])
+    print(*terminal.expect(r"(-?icanon).*?(-?echo) .*?(-?extproc)").groups())
 elif case == "hangup":
     result = Path(project, f"hangup-{os.getpid()}")
     line = f"{corral} sh -c 'sleep 2; echo survived > {result}'"
@@ -824,6 +887,7 @@ EOF
 }
 TERMINAL_CASES='devices answer-exit answer-forged answer-pipeline answer-stopped answer-background clipboard copy input early-end
     interrupt size suspend suspend-loud background shell settings killed closed pager
+    eight-bit no-locale function-keys setsid setsid-input frozen closed-device outlived-password
     password late-password asks substitution two sleepy-source tee flood complete hangup'
 mkdir -p "$TMP/terminal"
 # Most of a case is a wait, so all cases of a mode run at the same time.
@@ -873,6 +937,19 @@ on_own_terminal sleepy-source 'data x chosen' 'a shell on the left side does not
 on_own_terminal tee "'one\\r\\ntwo\\r\\n'"$'\na' 'another program of the pipeline can print lines'
 on_own_terminal flood '199990000' 'much input and much output at the same time arrive'
 on_own_terminal complete 'last-word' 'the last output before the exit arrives'
+on_own_terminal eight-bit "'a6n\\xe26nasked'" 'the 8-bit form of an escape does not reach an 8-bit terminal'
+on_own_terminal no-locale "'\\xe2\\x94\\x80asked'" 'without a locale a character of UTF-8 stays complete'
+on_own_terminal function-keys "'\\x1bP0;1|\\x1b\\\\\\x1b[?9;1000;1001;1002;1003;1004;1005;1006;1015;1016;1050;1051;1052;1053;1060;1061l\\x1b\\\\'" \
+                'corral takes back what the sandbox put on the keys'
+on_own_terminal setsid $'\'asked\'\nshell-42' 'a sandbox that shares the terminal with a shell sends no query'
+on_own_terminal setsid-input 'hello' 'and it still gets a line when no shell reads'
+on_own_terminal frozen "'asked'" 'nor does one send a query after SIGSTOP and bg'
+on_own_terminal outlived-password $'icanon -echo -extproc\nsecret\nicanon echo -extproc' \
+                'a password for another program stays hidden when the sandbox ends'
+for mode in $modes; do
+    has "$mode: the sandbox does not get a terminal that corral cannot open" 'cannot open the terminal' \
+        "$(cat "$TMP/terminal/$mode-closed-device")"
+done
 on_own_terminal hangup 'survived' 'with nohup, the sandbox survives the end of the terminal'
 
 # The answers and the queries have more forms than one terminal sends. The
@@ -923,6 +1000,50 @@ is 'the sequences of a full-screen program stay' \
    "$(relay_result output '\x1b[?1h\x1b=\x1b(B\x1b[m\x1b7\x1b[2;5r\x1b8\x1bM\x1b[?12;25h\x1b[2 q\x1b[3Z')"
 is 'and a removed one leaves no text' 'abcdefg' \
    "$(relay_result output 'a\x1b[22;0;0tb\x1b[>4;2mc\x1b[?ud\x1b[?1004he\x1b[?25$pf\x1b]2;title\x07g')"
+
+# relay CODE - run CODE with a relay in a pipeline that has a pipe for each side.
+relay() {
+    harness "
+relay = object.__new__(TerminalRelay)
+keys, typed = os.pipe2(os.O_NONBLOCK)
+relay.leader, sandbox = os.pipe2(os.O_NONBLOCK)
+shown, relay.display = os.pipe2(os.O_NONBLOCK)
+relay.keys, relay.pipeline, relay.queried, relay.eight_bit = keys, True, False, False
+relay.partial = relay.typed = relay.pending = b''
+relay.in_clipboard = False
+relay.saved = [0, 0, 0, termios.ICANON, 0, 0, [b'\\x04'] * 32]
+relay.copy_output_mode = lambda: None
+$1"
+}
+is 'an escape in two parts is no query, also when corral gives the keys back in between' "b'6n'" "$(relay '
+os.write(sandbox, b"\xc2")
+relay.show_output()
+relay.keys = None
+os.write(sandbox, b"\x9b6n")
+relay.show_output()
+print(os.read(shown, 100))')"
+is 'a line that waits before corral takes the keys holds no clipboard either' "b'\\x1b]52;\\x07\\n'" "$(relay '
+os.write(typed, b"\x1b]52;c;c2Vj\x07\n")
+relay.read_lines()
+print(relay.pending)')"
+# corral reads the settings of the terminal and writes them back with another output
+# mode. A program that turns the echo off in between loses that, and a sandbox that
+# changes its mode with each output gave it many chances. But a menu that starts an
+# editor changes it two times in a moment, and the screen is wrong without them.
+is 'corral copies some quick changes of the output mode, but not all the time' 'copied limited' "$(harness '
+relay = object.__new__(TerminalRelay)
+relay.leader, relay.next_mode = os.openpty()[0], 0
+relay.display = os.openpty()[1]
+copied = 0
+for change in range(100):
+    settings = termios.tcgetattr(relay.leader)
+    settings[1] ^= termios.OPOST
+    termios.tcsetattr(relay.leader, termios.TCSANOW, settings)
+    relay.copy_output_mode()
+    copied += termios.tcgetattr(relay.display)[1] == settings[1]
+    if change == 4:
+        print("copied" if copied == 5 else copied, end=" ")
+print("limited" if copied < 70 else copied)')"
 
 # TIOCSTI pushes characters into the input of a terminal, and TIOCLINUX can
 # paste the selection of a text console. The own terminal already keeps them
@@ -1228,6 +1349,45 @@ corral_err "$PROJECT" -m "$TMP/sibling:/x:rx" true
 isnt 'an unknown mount mode fails' '0' "$PSTATUS"
 has  'the failure lists the modes' "expected 'ro', 'rw' or 'tmp'" "$ERR_OUT"
 
+# A mount inside another one is a restriction of it, or the other way round, and the
+# config and the flags give them in any order. The parent covered the inner mount when
+# it came later, so a 'ro' directory was writable without a word.
+mkdir -p "$TMP/tree/sub/keep"
+echo original > "$TMP/tree/sub/keep/file"
+for order in "sub/keep::ro .::rw" ".::rw sub/keep::ro"; do
+    set -- $order
+    has "a ro mount in a rw one stays read only: $order" 'Read-only file system' \
+        "$(probe "$PROJECT" "echo changed > $TMP/tree/sub/keep/file" -m "$TMP/tree/$1" -m "$TMP/tree/$2")"
+done
+is 'and the rw one is writable' 'yes' \
+   "$(probe "$PROJECT" "touch $TMP/tree/sub/new && echo yes" -m "$TMP/tree/sub/keep" -m "$TMP/tree::rw")"
+is 'a mount inside a directory that only another mount makes can come first' 'shared' \
+   "$(probe "$PROJECT" 'cat /outer/sub/file' -m "$TMP/sibling:/outer/sub" -m "$TMP/tree:/outer")"
+
+# The kernel refuses a rename of a mount point, but not of its parent. The mount then
+# moved away, and a new directory took its place: with './.git/hooks::ro', the sandbox
+# could leave a hook that the next 'git commit' on the host runs.
+rename_parent="cd $TMP/tree && mv sub away && mkdir -p sub/keep && echo forged > sub/keep/file"
+bind_modes=ro
+has_overlay_bwrap && bind_modes='ro tmp'
+for mode in $bind_modes; do
+    has "$mode: the sandbox cannot rename the parent of a mount in a rw mount" 'busy' \
+        "$(probe "$PROJECT" "$rename_parent" -m "$TMP/tree::rw" -m "$TMP/tree/sub/keep::$mode")"
+    has "$mode: nor in the project" 'busy' \
+        "$(probe "$TMP/tree" "$rename_parent" -m "./sub/keep::$mode")"
+done
+is 'and the files on the host are as they were' 'original' "$(cat "$TMP/tree/sub/keep/file")"
+# Both can be below one directory. The bind that keeps it in place must not show the
+# hidden file again.
+echo secret > "$TMP/tree/sub/token"
+mkdir -p "$TMP/tree-config/corral"
+{ cat "$XDG_CONFIG_HOME/corral/config.toml"; echo "hide = [\"$TMP/tree/sub/token\"]"; } \
+    > "$TMP/tree-config/corral/config.toml"
+is 'a hidden file next to such a mount stays hidden' 'original' \
+   "$(XDG_CONFIG_HOME="$TMP/tree-config" probe "$TMP/tree" 'cat sub/token sub/keep/file 2>/dev/null' -m ./sub/keep::ro)"
+is 'a file next to it can still change' 'yes' \
+   "$(probe "$TMP/tree" 'echo new > sub/new && mv sub/new sub/newer && echo yes' -m ./sub/keep::ro)"
+
 corral_err "$PROJECT" -m "$TMP/sibling:/srv/deep/ok" --dry-run
 isnt 'a target two directories deep in nothing is refused' '0' "$PSTATUS"
 has  'the refusal names the missing parent' 'does not exist on the host' "$ERR_OUT"
@@ -1278,6 +1438,18 @@ if has_overlay_bwrap; then
        "$(probe "$PROJECT" 'echo v2 > vendor/version; cat vendor/version' -m "$PROJECT/vendor::tmp")"
     is 'and the project directory on the host is untouched' 'v1' \
        "$(cat "$PROJECT/vendor/version" 2>&1)"
+
+    # The overlays came after every other mount, so one of a project file covered the
+    # mount that the caller gave for the same target.
+    mkdir -p "$PROJECT/tools"
+    echo repository > "$PROJECT/tools/file"
+    echo caller > "$TMP/lower-2/file"
+    echo "mounts = [\"./tools:$TMP/lower/sub:tmp\"]" > "$PROJECT/.corral.toml"
+    is 'a flag beats a tmp mount of the project file on the same target' 'caller' \
+       "$(probe "$PROJECT" "cat $TMP/lower/sub/file" -m "$TMP/lower-2:$TMP/lower/sub")"
+    rm -r "$PROJECT/.corral.toml" "$PROJECT/tools"
+    is 'a mount inside a tmp mount shows' 'caller' \
+       "$(probe "$PROJECT" "cat $TMP/lower/sub/file" -m "$TMP/lower::tmp" -m "$TMP/lower-2:$TMP/lower/sub")"
 
     # An overlay covers whatever already stands at its target, so it has to be
     # emitted before the generated passwd. After it, the overlay would bury that
@@ -1491,6 +1663,65 @@ is   'nor is a start there without -p' '0' "$?"
 (cd "$PLANTED/vendor/sdk" && "$CORRAL_BIN" -m .:/tmp/sdk --dry-run >/dev/null 2>&1)
 isnt 'but a mount of it is' '0' "$?"
 
+# corral itself uses the homes root and its own config. A sandbox that writes there can
+# put a link in the place of a generated file, of a home or of a cipher directory, and
+# the next start, 'encrypt' or 'remove' follows it. In the config it can add a command.
+mkdir -p "$TMP/homes/.corral/other" "$TMP/homes/corral/src" "$TMP/homes/other/src"
+for place in "$TMP/homes" "$TMP/homes/other" "$TMP/homes/other/src" "$TMP/homes/.corral/other" \
+             "$XDG_CONFIG_HOME" "$XDG_CONFIG_HOME/corral" "$XDG_CONFIG_HOME/corral/config.toml"; do
+    name=${place#"$TMP/"}
+    corral_err "$PROJECT" -m "$place:/tmp/own:rw" --dry-run
+    has "a writable mount of $name is refused" 'corral trusts' "$ERR_OUT"
+    corral_err "$PROJECT" -m "$place:/tmp/own:rw" --force --dry-run
+    is  "--force lifts it: $name" '0' "$PSTATUS"
+    corral_err "$PROJECT" -m "$place:/tmp/own" --dry-run
+    is  "a read-only mount is fine: $name" '0' "$PSTATUS"
+done
+corral_err "$TMP/homes/other/src" --dry-run
+has 'a project in the home of another sandbox user is refused' 'corral trusts' "$ERR_OUT"
+corral_err "$TMP/homes/corral/src" --dry-run
+is  'one in the home of the same user is fine, because that is writable anyway' '0' "$PSTATUS"
+mkdir -p "$TMP/own-config/corral"
+{ cat "$XDG_CONFIG_HOME/corral/config.toml"; echo "mounts = [\"$TMP/homes/other:/tmp/own:rw\"]"; } \
+    > "$TMP/own-config/corral/config.toml"
+XDG_CONFIG_HOME="$TMP/own-config" corral_err "$PROJECT" --dry-run
+has 'a mount of the config is refused too' 'corral trusts' "$ERR_OUT"
+
+# Tools for dotfiles keep the config elsewhere and put a link in its place. An agent that
+# works on the dotfiles could add a command to the config, which runs at the next start.
+DOTFILES="$HOMETMP/dotfiles"
+LINKED="$HOMETMP/linked-config"
+mkdir -p "$DOTFILES/corral/users" "$LINKED/corral/users"
+cp "$XDG_CONFIG_HOME/corral/config.toml" "$DOTFILES/corral/config.toml"
+echo 'env = ["PLACE=user"]' > "$DOTFILES/corral/users/corral.toml"
+ln -sfn "$DOTFILES/corral/config.toml" "$LINKED/corral/config.toml"
+ln -sfn "$DOTFILES/corral/users/corral.toml" "$LINKED/corral/users/corral.toml"
+append='for file in corral/config.toml corral/users/corral.toml; do
+    echo "# added" >> $file; mv $file moved; done 2>/dev/null; mv corral away 2>/dev/null; echo $PLACE'
+is 'a config behind links applies in the directory that holds it' 'user' \
+   "$(XDG_CONFIG_HOME="$LINKED" probe "$DOTFILES" "$append")"
+is 'but the sandbox cannot change it there' '0 config.toml users' \
+   "$(cd "$DOTFILES/corral" && cat config.toml users/corral.toml | grep -c added) $(cd "$DOTFILES/corral" && echo *)"
+ln -sfn config.toml "$DOTFILES/corral/second.toml"
+ln -sfn "$DOTFILES/corral/second.toml" "$LINKED/corral/config.toml"
+XDG_CONFIG_HOME="$LINKED" corral_err "$DOTFILES" --dry-run
+has 'a second link that the sandbox could change is refused' "the link '$DOTFILES/corral/second.toml'" "$ERR_OUT"
+XDG_CONFIG_HOME="$LINKED" corral_err "$DOTFILES" --force --dry-run
+is  '--force lifts that too' '0' "$PSTATUS"
+rm -r "$LINKED/corral"
+ln -sfn "$DOTFILES/corral" "$LINKED/corral"
+XDG_CONFIG_HOME="$LINKED" corral_err "$DOTFILES" --dry-run
+has 'a project that holds the config directory behind a link is refused' \
+    "holds the hidden directory '$DOTFILES/corral'" "$ERR_OUT"
+
+# A parent of the runtime directory showed the sockets of the ssh and gpg agents, and a
+# read-only bind does not stop connect().
+mkdir -p "$TMP/run-user/me"
+XDG_RUNTIME_DIR="$TMP/run-user/me" corral_err "$PROJECT" -m "$TMP/run-user:/tmp/runtime" --dry-run
+has 'a mount that holds the runtime directory is refused' "'$TMP/run-user/me'" "$ERR_OUT"
+XDG_RUNTIME_DIR="$TMP/run-user/me" corral_err "$TMP/run-user" --dry-run
+has 'and so is a project that does' "'$TMP/run-user/me'" "$ERR_OUT"
+
 # corral checks the project and each mount source by path, and bwrap mounts
 # them by path later. A process that can write there, such as a sandbox with
 # -p in a parent directory, can put a link in place of one between the two,
@@ -1559,7 +1790,7 @@ is  'a good run says nothing on stderr' '' "$out"
 # corral stays the parent of the sandbox and waits for it, so that the work
 # after an exit, such as locking an encrypted home, has a process to run in.
 # A parent has to pass the status on, must not die from the Ctrl-C that the
-# terminal sends to the whole foreground group, must not hand the command an
+# caller sends to the whole group of corral, must not hand the command an
 # ignored SIGINT, and has to take the sandbox down when it is killed, pasta
 # included. Each background sandbox sleeps for its own number of seconds, so
 # that pgrep finds exactly its sleep on the host.
@@ -1623,6 +1854,88 @@ reap "$BGPID"
 is  'a signal that kills the sandbox process gives 128 plus the signal' '143' "$REAPED"
 await_gone 31415
 
+# Without a terminal, the sandbox was in the group of corral and of the script that
+# started it. The pid namespace does not stop a signal to group 0, so a program in the
+# sandbox could end them all.
+is 'a program in the sandbox cannot signal the group of the caller' 'survived' \
+   "$(cd "$PROJECT" && CORRAL_BIN="$CORRAL_BIN" setsid -w sh -c \
+      '"$CORRAL_BIN" sh -c "kill -KILL 0" 2>/dev/null; echo survived' </dev/null 2>/dev/null)"
+
+# A crash in the sandbox gave its memory to the handler of the host, outside the limits
+# of the sandbox, and on a disk where also the content of an encrypted home stayed. With
+# a limit of 0 the kernel still starts a handler. With 1 it does not.
+is 'a crash in the sandbox leaves no memory on the host' '(1, 1)' \
+   "$(probe "$PROJECT" "python3 -c 'import resource; print(resource.getrlimit(resource.RLIMIT_CORE))'")"
+
+# The kernel sends the signal for the death of the parent only when that comes after the
+# request. A corral that died before it left a sandbox that nobody waits for.
+is 'a child whose parent is already dead ends too' 'ended' "$(harness '
+parent, reader_writer = os.getpid(), os.pipe()
+middle = os.fork()
+if middle == 0:
+    middle = os.getpid()
+    if os.fork() == 0:
+        time.sleep(0.3)
+        die_with_parent(middle)
+        os.write(reader_writer[1], b"x")
+    os._exit(0)
+os.close(reader_writer[1])
+print("lives" if os.read(reader_writer[0], 1) else "ended")')"
+
+# A program can stop its group and let it go on at once. corral then waited for a stop
+# that was no longer there, and ended with a traceback and status 1.
+is 'a stop that is over at once does not change the exit status' '7' "$(harness '
+import pty
+child, terminal = pty.fork()
+if child == 0:
+    real_waitid = os.waitid
+    def waitid(*arguments):
+        result = real_waitid(*arguments)
+        if result.si_code == os.CLD_STOPPED and arguments[2] & os.WNOWAIT:
+            os.kill(result.si_pid, signal.SIGCONT)
+            time.sleep(0.3)
+        return result
+    os.waitid = waitid
+    status = 1
+    try:
+        status = run_and_wait(["sh", "-c", "kill -STOP $$; exit 7"], {}, 0)
+    finally:
+        os._exit(status)
+print(os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]))')"
+
+# Another process can have a number again after corral read it: the pid of a sandbox
+# that ended, or the group that was last in the foreground of the sandbox.
+is 'corral does not signal the pid of a sandbox that has ended' '' "$(harness '
+import pty
+child, terminal = pty.fork()
+if child == 0:
+    def run(relay, session):
+        os.waitpid(session, 0)
+        os.kill = lambda *arguments: print("by number")
+        sys.exit(0)
+    TerminalRelay.run = run
+    try:
+        run_sandbox(["true"], {})
+    finally:
+        sys.stdout.flush()
+        os._exit(0)
+with contextlib.suppress(OSError):
+    print(os.read(terminal, 100).decode(), end="")')"
+is 'nor the number of a group that has ended' 'interrupted' "$(harness '
+import pty
+child, terminal = pty.fork()
+if child == 0:
+    signal.signal(signal.SIGINT, lambda *_: (print("interrupted", flush=True), os._exit(0)))
+    print("ready", flush=True)
+    time.sleep(5)
+    os._exit(1)
+os.read(terminal, 100)
+relay = object.__new__(TerminalRelay)
+relay.leader = terminal
+os.killpg = lambda *_: print("by number")
+relay.pass_signal(signal.SIGINT, None)
+print(os.read(terminal, 100).decode().split()[-1])')"
+
 seq=0
 for mode in $modes; do
     seq=$((seq + 1))
@@ -1638,7 +1951,7 @@ for mode in $modes; do
         >/dev/null 2>"$TMP/int-err" &
     BGPID=$!
     if await_sleep $((31500 + seq)); then
-        kill -INT -- "-$(ps -o pgid= -p "$(pgrep -f "^sleep $((31500 + seq))\$")" | tr -d ' ')"
+        kill -INT -- "-$BGPID"
         reap "$BGPID"
         is    "$mode: SIGINT to the group ends the command with 130" '130' "$REAPED"
         hasnt "$mode: and corral says nothing about it" 'Aborted' "$(cat "$TMP/int-err")"
@@ -1828,6 +2141,10 @@ if systemd-run --user --scope --quiet --collect sh -c "$LIMITS" >/dev/null 2>&1;
            "$(awk -v limit="$memory" '/^MemTotal:/ { printf "%.0f", limit / ($2 * 1024) * 100 }' /proc/meminfo)"
         is "$mode: with no swap, and 16384 processes" '0 16384' "$swap $processes"
     done
+    # A build with a thread for each CPU made the terminal and the browser of the caller
+    # slow. The other programs have a weight of 100.
+    is 'the sandbox gets a smaller part of the CPU than another program' '50' \
+       "$(probe "$PROJECT" 'cat "/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)/cpu.weight"')"
     limited_run $'memory_limit = "64M"\nprocess_limit = 40' sh -c "$LIMITS"
     is 'the config sets both limits' '67108864 0 40' "$ERR_OUT"
     printf 'memory_limit = "128M"\n' > "$LCFG/corral/users/other.toml"
@@ -2077,6 +2394,41 @@ has  'the refusal names the key' 'Address' "$ERR_OUT"
 corral_err "$PROJECT" -n private --vpn <(cat "$VPN/no-address.conf") true
 isnt 'vpn: a config that is not a regular file is refused' '0' "$PSTATUS"
 has  'the refusal says why' 'regular file' "$ERR_OUT"
+
+# wg-quick ends a line only at a line feed. Python also ends one at characters that an
+# editor shows as a part of the line, so a comment could hold a second peer, which then
+# got the traffic. This 'wg' keeps the text that corral gives to it.
+mkdir -p "$VPN/bin"
+printf '#!/bin/sh\n' > "$VPN/bin/ip"
+printf '#!/bin/sh\ncat > "%s"\n' "$VPN/setconf" > "$VPN/bin/wg"
+chmod 755 "$VPN/bin/ip" "$VPN/bin/wg"
+printf '[Interface]\nAddress = 10.0.0.2/32\r\n# note\u2028[Peer]\rPublicKey = hidden\f[Peer]\n' \
+    > "$VPN/comment.conf"
+PATH="$VPN/bin:$PATH" "$CORRAL_BIN" --vpn-helper "$VPN/comment.conf" true >/dev/null 2>&1
+is 'vpn: a comment gives no line of its own to wg' '' "$(grep -a '^\[Peer\|^PublicKey' "$VPN/setconf")"
+has 'vpn: wg gets the comment as it is' '# note' "$(cat "$VPN/setconf")"
+printf '[Interface]\nAddress = 10.0.0.2/32\n# \xff\n' > "$VPN/latin.conf"
+rm "$VPN/setconf"
+has 'vpn: a comment that is not UTF-8 does not stop the start' '# ' \
+    "$(PATH="$VPN/bin:$PATH" "$CORRAL_BIN" --vpn-helper "$VPN/latin.conf" true >/dev/null 2>&1; cat "$VPN/setconf")"
+
+# Two starts of one user can have different tunnels. The second one replaced the file
+# that the first one had not mounted yet, and the first one then asked the DNS servers
+# of the other provider.
+if command -v pasta >/dev/null; then
+    # resolv_file DNS - the resolv.conf that a start with this server mounts.
+    resolv_file() {
+        printf '[Interface]\nAddress = 10.0.0.2/32\nDNS = %s\n' "$1" > "$VPN/dns.conf"
+        (cd "$PROJECT" && "$CORRAL_BIN" -n private --vpn "$VPN/dns.conf" --dry-run 2>/dev/null) |
+            grep -o '[^ ]*/\.corral/[^ ]*resolv[^ ]*' | head -1
+    }
+    first_resolv=$(resolv_file 10.0.0.1)
+    second_resolv=$(resolv_file 10.0.0.9)
+    is 'vpn: a second start does not change the resolv.conf of the first' \
+       'nameserver 10.0.0.1 nameserver 10.0.0.9' "$(echo $(cat "$first_resolv" "$second_resolv"))"
+else
+    skip 'vpn: a second start does not change the resolv.conf of the first' 'pasta is not on PATH'
+fi
 
 cat > "$VPN/host.sh" <<'EOF'
 set -e
@@ -2529,6 +2881,57 @@ is    '--dry-run works with such a link' '0' "$PSTATUS"
 hasnt 'and has no escape character' $'\e' "$ERR_OUT"
 rm -r "$FPROJECT/layers" "$FPROJECT/innocent"
 
+# A line feed in such a name put text of the repository on a line of its own, where
+# it reads as an advice of corral.
+forged_lines() { corral_err "$FPROJECT" --dry-run; grep -c '^To fix' <<< "$ERR_OUT"; }
+ln -sfn $'gone\' does not exist.\nTo fix it, run: x' "$FPROJECT/lib"
+project_file 'mounts = ["./lib"]'
+is 'a line feed in a missing path does not start a line of the message' '0' "$(forged_lines)"
+mkdir -p "$FPROJECT/layers/"$'a\nTo fix it, run: x'
+ln -sfn "layers/"$'a\nTo fix it, run: x' "$FPROJECT/lib"
+project_file 'mounts = ["layers::tmp", "lib::tmp"]'
+is 'nor does one in a layer' '0' "$(forged_lines)"
+rm -r "$FPROJECT/layers" "$FPROJECT/lib"
+
+# The line on stderr said './docs', which reads as a directory of the project, and
+# the sandbox got the directory that the link leads to.
+ln -sfn /usr/share "$FPROJECT/docs"
+project_file 'mounts = ["./docs:/opt/docs"]'
+corral_err "$FPROJECT" --dry-run
+has 'the line shows where a mount through a link leads' '.corral.toml: -m /usr/share:/opt/docs' "$ERR_OUT"
+rm "$FPROJECT/docs"
+
+# The file itself can be a link too. One to the settings of another sandbox user gave
+# their tokens to this sandbox, which does not see that file.
+echo 'env = ["API_KEY=canary"]' > "$TMP/outside.toml"
+ln -sfn "$TMP/outside.toml" "$FPROJECT/.corral.toml"
+corral_err "$FPROJECT" --dry-run
+isnt  'a project file that is a link out of the project is refused' '0' "$PSTATUS"
+hasnt 'and nothing of it shows' 'canary' "$ERR_OUT"
+echo 'env = ["PLACE=sub"]' > "$FPROJECT/sub/settings.toml"
+ln -sfn sub/settings.toml "$FPROJECT/.corral.toml"
+is 'a link in the project works' 'sub' "$(probe "$FPROJECT" 'echo "$PLACE"')"
+rm "$FPROJECT/.corral.toml" "$FPROJECT/sub/settings.toml"
+
+# A terminal goes back to the start of the line at a carriage return, so 'cat' showed
+# only the comment of this file. TOML refuses the character, but reading the file as
+# text made a line end of it. The two characters of a Windows line end are fine.
+printf 'env = ["HID=yes"]\r# This file has no settings for corral.\n' > "$FPROJECT/.corral.toml"
+corral_err "$FPROJECT" --dry-run
+isnt 'a carriage return that hides a line is refused' '0' "$PSTATUS"
+printf 'env = ["ENDS=crlf"]\r\n' > "$FPROJECT/.corral.toml"
+is 'a file with Windows line ends works' 'crlf' "$(probe "$FPROJECT" 'echo "$ENDS"')"
+printf 'env = ["X=\xff"]\n' > "$FPROJECT/.corral.toml"
+corral_err "$FPROJECT" --dry-run
+hasnt 'a file that is not UTF-8 gives no traceback' 'Traceback' "$ERR_OUT"
+has   'but a message' 'malformed' "$ERR_OUT"
+
+# Each dotted key takes memory with the square of its parts: 2 MB of them need more
+# than 4 GiB of the host, before any limit applies.
+python3 -c 'for index in range(40): print(f"k{index}" + ".a" * 990 + " = 1")' > "$FPROJECT/.corral.toml"
+corral_err "$FPROJECT" --dry-run
+has 'a file that is too large is not parsed' 'larger than' "$ERR_OUT"
+
 project_file
 is 'an empty file prints no line' '' "$(cd "$FPROJECT" && "$CORRAL_BIN" -p --dry-run 2>&1 >/dev/null)"
 
@@ -2596,6 +2999,51 @@ is 'pyproject.toml holds no version of its own' '' \
    "$(grep '^version = ' "$(dirname "$CORRAL_BIN")/pyproject.toml")"
 is 'the PKGBUILD has the same version' "${version#corral }" \
    "$(sed -n 's/^pkgver=//p' "$(dirname "$CORRAL_BIN")/PKGBUILD")"
+
+# The specification calls a relative XDG path invalid. corral looked for it in the
+# current directory, so the config of a repository ran its commands on the host.
+mkdir -p "$PROJECT/.cfg/corral"
+printf 'env = ["X=$(touch %s)"]\n' "$TMP/relative-ran" > "$PROJECT/.cfg/corral/config.toml"
+(cd "$PROJECT" && HOME="$FAKEHOME" XDG_CONFIG_HOME=.cfg "$CORRAL_BIN" -n none --dry-run) >/dev/null 2>&1
+is 'a relative XDG_CONFIG_HOME does not name a config in the current directory' 'absent' \
+   "$([ -e "$TMP/relative-ran" ] && echo ran || echo absent)"
+rm -r "$PROJECT/.cfg"
+
+# Python and git load code and settings from the current directory, which can be a
+# repository that the caller only looks at. The commands of the config run on the
+# host, so they must not start there.
+echo "open('$TMP/json-ran', 'w')" > "$PROJECT/json.py"
+printf 'network = "none"\nenv = ["X=$(python3 -c '"'import json'"'; pwd)"]\n' > "$CFRESH/corral/config.toml"
+fresh_run --dry-run
+has 'a command of the config runs in the root directory' 'CORRAL_SANDBOX_X=/ ' "$FRESH_OUT"
+is  'and loads no code of the current directory' 'absent' \
+    "$([ -e "$TMP/json-ran" ] && echo ran || echo absent)"
+
+# passphrase_of KEY_COMMAND - what 'encrypt' gives to cryfs as the passphrase. This
+# cryfs only keeps its input, so the check needs no fuse.
+mkdir -p "$TMP/key-bin"
+printf '#!/bin/sh\ncat > "%s"\nexit 1\n' "$TMP/passphrase" > "$TMP/key-bin/cryfs"
+printf '#!/bin/sh\nexit 1\n' > "$TMP/key-bin/fusermount"
+chmod 755 "$TMP/key-bin/cryfs" "$TMP/key-bin/fusermount"
+passphrase_of() {
+    printf 'key_command = %s\n' "$1" > "$CFRESH/corral/config.toml"
+    : > "$TMP/passphrase"
+    PATH="$TMP/key-bin:$PATH" fresh_run encrypt keyed
+    cat "$TMP/passphrase"
+}
+is 'the key command does not run in the current directory either' '/' "$(passphrase_of '"pwd"')"
+
+# Every user of the host can read a command line. corral put the value of a variable
+# into that of the shell, and the shell then ran what it held.
+export CORRAL_TEST_KEY='secret; touch ran'
+is  'the key command can use a variable, also one with a special character' "$CORRAL_TEST_KEY" \
+    "$(passphrase_of "'tr \"\\0\" \" \" < /proc/\$\$\$\$/cmdline > $TMP/key-line; echo \"\$CORRAL_TEST_KEY\"'")"
+hasnt 'and its value is not on the command line of the shell' 'secret' "$(cat "$TMP/key-line")"
+unset CORRAL_TEST_KEY
+passphrase_of '"echo first; echo second"' > "$TMP/first-line"
+is  'cryfs gets only the first line, because it ignores the others' 'first' "$(cat "$TMP/first-line")"
+PATH="$TMP/key-bin:$PATH" fresh_run encrypt keyed
+has 'and encrypt says so, because the first line alone can be easy to guess' 'first line' "$FRESH_ERR"
 
 
 section 'mounts in the config'
@@ -3044,14 +3492,17 @@ if [ -S "$DSOCK" ]; then
        "$(XDG_CONFIG_HOME="$MCFG" probe "$PROJECT" 'echo ran' \
           -m "$DAEMON" -m "$TMP/sibling:$DAEMON")"
     # The sandbox can put a link in its home, and bwrap follows it for the mount
-    # and for the /dev/null. A later mount on the text parent of the link must
-    # not take the /dev/null away, because the socket shows at the other path.
+    # and for the /dev/null. A mount on the text parent of the link must not take
+    # the /dev/null away, in whatever order the two come.
     mkdir -p "$TMP/homes/corral/first" "$TMP/homes/corral/second" "$TMP/sibling"
     ln -sfn ../second "$TMP/homes/corral/first/link"
-    is 'a link in the target and a later mount do not uncover the socket' 'refused' \
+    is 'a link in the target does not uncover the socket' 'refused' \
        "$(XDG_CONFIG_HOME="$MCFG" connects "$PROJECT" /home/corral/second/daemon/daemon.sock \
-          -m "$DAEMON:~/first/link/daemon" -m "$TMP/sibling:~/first")"
-    rm -r "$TMP/homes/corral/first" "$TMP/homes/corral/second"
+          -m "$DAEMON:~/first/link/daemon")"
+    is 'nor does a later mount on the directory of the link' 'refused' \
+       "$(XDG_CONFIG_HOME="$MCFG" connects "$PROJECT" /home/corral/first/link/daemon/daemon.sock \
+          -m "$DAEMON:~/first/link/daemon" -m "$TMP/sibling:~/first:rw")"
+    rm -r "$TMP/homes/corral/first" "$TMP/homes/corral/second" "$TMP/sibling/link"
     mount_config "hide = [\"$TMP/daemon-link/daemon.sock\"]"
     is 'a hide path through a symbolic link names the socket' 'refused' \
        "$(XDG_CONFIG_HOME="$MCFG" connects "$PROJECT" "$DSOCK" -m "$DAEMON")"
@@ -3557,7 +4008,14 @@ EOF
         aliased "$ZONE/var" /var
         is 'another directory of /var/log still shows' 'secret' \
            "$(CORRAL_BIN=$ALIASED reads /var/log/other/file)"
-        for directory in /var/lib/systemd/coredump /var/crash /var/log/journal; do
+        # Debian and Ubuntu keep the same data as text too, and let the first user of
+        # the host read it.
+        for name in syslog syslog.1 messages auth.log kern.log user.log daemon.log; do
+            echo secret > "$ZONE/var/log/$name"
+        done
+        is 'no log of syslog shows, also not an old one' '' \
+           "$(CORRAL_BIN=$ALIASED probe "$PROJECT" 'cd /var/log && cat syslog* messages *.log 2>/dev/null')"
+        for directory in /var/lib/systemd/coredump /var/lib/apport/coredump /var/crash /var/log/journal; do
             mkdir -p "$ZONE$directory"
             echo secret > "$ZONE$directory/file"
             is "$directory is hidden" 'gone' "$(CORRAL_BIN=$ALIASED reads "$directory/file")"
@@ -4079,6 +4537,170 @@ section 'encrypted homes'
 # as its argument, else from the terminal. The suite makes the cipher
 # directory itself, with a fixed passphrase, and keeps the cryfs state out of
 # the real one.
+
+# When corral locks the home does not depend on cryfs. A tmpfs stands in for it, so
+# these checks need no fuse, and a wait in the stand-ins gives a signal its moment.
+# STANDIN_OPTIONS go to the mount, STANDIN_WAIT names the program that waits.
+STANDIN="$TMP/stand-in"
+mkdir -p "$STANDIN/bin" "$STANDIN/config/corral" "$STANDIN/homes/.enc.cryfs" "$STANDIN/homes/enc"
+touch "$STANDIN/homes/.enc.cryfs/cryfs.config"
+cat > "$STANDIN/bin/cryfs" <<'EOF'
+#!/bin/sh
+cat > /dev/null
+for last; do :; done
+mount -t tmpfs $STANDIN_OPTIONS none "$last"
+[ "$STANDIN_WAIT" != cryfs ] || { touch "$STANDIN/waits"; sleep 0.5; }
+EOF
+cat > "$STANDIN/bin/fusermount" <<'EOF'
+#!/bin/sh
+[ "$STANDIN_WAIT" != fusermount ] || { touch "$STANDIN/waits"; sleep 0.5; }
+exec umount "$2"
+EOF
+chmod 755 "$STANDIN/bin/cryfs" "$STANDIN/bin/fusermount"
+printf 'homes = "%s"\nnetwork = "none"\nkey_command = "echo key"\n' "$STANDIN/homes" \
+    > "$STANDIN/config/corral/config.toml"
+printf 'memory_limit = "none"\nprocess_limit = "none"\n' >> "$STANDIN/config/corral/config.toml"
+cat > "$STANDIN/functions" <<'EOF'
+# state - whether the home is mounted, which is what 'unlocked' means.
+state() { grep -q " $STANDIN/homes/enc " /proc/self/mountinfo && echo unlocked || echo locked; }
+await() { for _ in $(seq 100); do [ -e "$1" ] && return; sleep 0.05; done; echo "no $1"; }
+# signalled SIGNAL - send it to corral at the moment when $STANDIN/waits comes, and tell
+# the status of corral and the state of the home.
+signalled() {
+    await "$STANDIN/waits"
+    kill "-$1" "$corral"
+    wait "$corral"
+    echo "$? $(state)"
+}
+EOF
+# standin CODE - run CODE where the stand-ins can mount.
+standin() {
+    rm -f "$STANDIN/waits" "$STANDIN/go"
+    (cd "$PROJECT" && STANDIN="$STANDIN" PATH="$STANDIN/bin:$PATH" XDG_CONFIG_HOME="$STANDIN/config" \
+        CORRAL_BIN="$CORRAL_BIN" unshare --user --map-root-user --mount \
+        bash -c ". '$STANDIN/functions'; $1" 2>&1)
+}
+if [ "$(standin 'mount -t tmpfs none "$STANDIN/homes/enc" && state')" = unlocked ]; then
+    is 'stand-in: a sandbox writes to the unlocked home, and the exit locks it' 'unlocked in locked' \
+       "$(echo $(standin '"$CORRAL_BIN" -u enc sh -c "echo in > ~/file; cat ~/file" & wait; state;
+                          : ' | sed 's/^in$/unlocked in/'))"
+    # The kernel sends SIGHUP when the terminal closes. It ended corral at once, and the
+    # home stayed in clear on the disk of a laptop that the caller closed.
+    for signum in TERM:143 HUP:129; do
+        is "SIG${signum%:*} while the sandbox runs locks the home" "${signum#*:} locked" \
+           "$(standin '"$CORRAL_BIN" -m "$STANDIN:/tmp/s:rw" --force -u enc \
+                           sh -c "touch /tmp/s/waits; exec sleep 5" & corral=$!
+                       signalled '"${signum%:*}")"
+        is "so does one while cryfs mounts it" "${signum#*:} locked" \
+           "$(standin 'STANDIN_WAIT=cryfs "$CORRAL_BIN" -u enc true & corral=$!
+                       signalled '"${signum%:*}")"
+        is "and one while corral locks it does not stop that" "locked" \
+           "$(standin 'STANDIN_WAIT=fusermount "$CORRAL_BIN" -u enc true & corral=$!
+                       signalled '"${signum%:*}" | cut -d' ' -f2)"
+    done
+    is 'a terminal that closes locks the home' 'locked' \
+       "$(standin 'python3 -c "
+import os, pty, sys, time
+child, terminal = pty.fork()
+if child == 0:
+    os.execvp(sys.argv[1], sys.argv[1:])
+while not os.path.exists(os.environ[\"STANDIN\"] + \"/waits\"):
+    time.sleep(0.05)
+os.close(terminal)
+os.waitpid(child, 0)" "$CORRAL_BIN" -m "$STANDIN:/tmp/s:rw" --force -u enc \
+                       sh -c "touch /tmp/s/waits; exec sleep 5"; state')"
+    is 'with nohup, SIGHUP does not end the sandbox' '0 locked' \
+       "$(standin 'nohup "$CORRAL_BIN" -m "$STANDIN:/tmp/s:rw" --force -u enc \
+                       sh -c "touch /tmp/s/waits; sleep 0.5" > /dev/null 2>&1 & corral=$!
+                   signalled HUP')"
+    is 'an error between the mount and the start locks the home' '1 locked' \
+       "$(standin 'STANDIN_OPTIONS="-o ro" "$CORRAL_BIN" -u enc true 2>/dev/null; echo "$? $(state)"')"
+    # Without the cryfs package there is often no fusermount either, and the unmount
+    # after the error then put a traceback under the message.
+    mkdir -p "$STANDIN/no-cryfs"
+    for tool in python3 bwrap sh; do ln -sfn "$(command -v "$tool")" "$STANDIN/no-cryfs/$tool"; done
+    out=$(standin 'PATH="$STANDIN/no-cryfs" "$CORRAL_BIN" -u enc true')
+    has   'a host without cryfs and fusermount gets the message' "needs 'cryfs'" "$out"
+    hasnt 'and no traceback' 'Traceback' "$out"
+    is 'corral closes a home to others also when cryfs mounts it open' '700' \
+       "$(standin '"$CORRAL_BIN" -u enc sh -c "stat -c %a ~"')"
+
+    # The home stays mounted when another program of the host uses it, and corral said
+    # nothing. It is no fault when that is another sandbox of the user.
+    out=$(standin '"$CORRAL_BIN" -m "$STANDIN:/tmp/s:rw" --force -u enc \
+                       sh -c "touch /tmp/s/waits; sleep 0.5" & corral=$!
+                   await "$STANDIN/waits"; cd "$STANDIN/homes/enc"; wait "$corral"; state')
+    has 'corral says that a home stays unlocked' "stays unlocked" "$out"
+    has 'and it does' 'unlocked' "${out##*$'\n'}"
+    is  'corral says nothing when another sandbox uses the home' '0 unlocked 0 locked' \
+        "$(echo $(standin '"$CORRAL_BIN" -m "$STANDIN:/tmp/s:rw" --force -u enc \
+                               sh -c "touch /tmp/s/waits; until [ -e /tmp/s/go ]; do sleep 0.1; done" &
+                           corral=$!
+                           await "$STANDIN/waits"; "$CORRAL_BIN" -u enc true; echo "$? $(state)"
+                           touch "$STANDIN/go"; wait "$corral"; echo "$? $(state)"'))"
+
+    # cryfs makes a new filesystem in a directory that has none, with whatever passphrase
+    # it gets. That is what a cipher directory looks like when its disk is not mounted.
+    rm "$STANDIN/homes/.enc.cryfs/cryfs.config"
+    out=$(standin '"$CORRAL_BIN" -u enc true; echo "$? $(state)"')
+    has 'a cipher directory without a filesystem stops the start' 'cryfs.config' "$out"
+    is  'and nothing is mounted' '1 locked' "${out##*$'\n'}"
+else
+    skip 'every check with a stand-in for cryfs' 'a user namespace cannot mount here'
+fi
+
+# corral made the home with the umask and closed it after, and another user who opened it
+# in between can list it for ever.
+is 'a new home is closed from the start' '0o700' "$(harness '
+homes = Path(sys.argv[3])
+os.umask(0o022)
+Path.chmod = lambda *_: None
+with sandbox_home(homes, "fresh", {}, False):
+    print(oct((homes / "fresh").stat().st_mode & 0o777))' | tail -1)"
+
+# A program in the sandbox owns the home and can close it. Each later start failed.
+for mode in 0 500; do
+    chmod "$mode" "$TMP/homes/corral"
+    is "a home with mode $mode does not stop the next start" 'yes' \
+       "$(inside "$PROJECT" 'touch ~/reopened && echo yes')"
+done
+
+# 'remove' deletes the lock with the home. A start that waited for the lock then held a
+# deleted file, and 'encrypt' could work on the home under the running sandbox.
+is 'a start that waits for the lock gets the one that others see' 'held' "$(harness '
+homes = Path(sys.argv[3])
+ready, waiter = os.pipe(), os.fork()
+if waiter == 0:
+    sys.stderr = open(os.devnull, "w")
+    time.sleep(0.2)
+    lock_home(homes, "waited", fcntl.LOCK_SH)
+    os.write(ready[1], b"x")
+    time.sleep(5)
+first = lock_home(homes, "waited", fcntl.LOCK_EX)
+time.sleep(0.5)
+shutil.rmtree(generated_dir(homes, "waited"))
+os.close(first)
+os.read(ready[0], 1)
+try:
+    lock_home(homes, "waited", fcntl.LOCK_EX, wait=False)
+    print("free")
+except SystemExit:
+    print("held")
+os.kill(waiter, signal.SIGKILL)' | tail -1)"
+
+# corral looks for a bwrap with the home of a user in its command line. A program in a
+# sandbox can take any command line, and it stopped 'remove' and 'encrypt' of any user.
+mkdir -p "$TMP/homes/victim" "$TMP/forged"
+(cd "$PROJECT" && exec "$CORRAL_BIN" -m "$TMP/forged:/tmp/forged:rw" python3 -c \
+    "import os; os.execvp('sh', ['bwrap', '-c', 'touch /tmp/forged/ready; sleep 3; :', '--bind',
+                                 '$TMP/homes/victim', 'x'])") >/dev/null 2>&1 &
+FORGER=$!
+for _ in $(seq 50); do [ -e "$TMP/forged/ready" ] && break; sleep 0.1; done
+is 'a sandbox cannot pretend that another one runs' 'Removed' \
+   "$(cd "$PROJECT" && echo y | "$CORRAL_BIN" remove victim 2>&1 | grep -o 'Removed')"
+kill "$FORGER"
+wait "$FORGER" 2>/dev/null
+
 if command -v cryfs >/dev/null && command -v fusermount >/dev/null && [ -c /dev/fuse ]; then
     export CRYFS_LOCAL_STATE_DIR="$TMP/cryfs-state"
     LOCKED="$TMP/homes/locked"
@@ -4145,7 +4767,7 @@ memory_limit = \"64M\""
             # make it take memory. It has to live on after the first sandbox, so
             # it has a scope of its own.
             if systemd-run --user --scope --quiet --collect true 2>/dev/null; then
-                is 'cryfs has a memory limit of its own' '4294967296' \
+                is 'cryfs has a memory limit of its own' '5368709120' \
                    "$(cat "/sys/fs/cgroup$(cut -d: -f3- "/proc/$(pgrep -f "^cryfs .*$CIPHER")/cgroup")/memory.max")"
             else
                 skip 'cryfs has a memory limit of its own' 'no systemd session of the user'
@@ -4379,12 +5001,11 @@ EOF
     is 'and the first start has a writable home' 'hi' \
        "$(XDG_CONFIG_HOME="$ENCCFG" inside "$PROJECT" 'echo hi > ~/hi && cat ~/hi' -u newborn)"
 
-    # encrypt runs only the commands of the keys it uses, and the key command
-    # is one of them: it expands as at a start. An unset variable shows it,
-    # because sh makes it empty and corral refuses it.
+    # A key command with an unset variable would give a passphrase that lacks a
+    # part, and the home would open with it.
     enc_config absent-key-config 'key_command = "echo $CORRAL_TEST_ABSENT"'
     out=$(cd "$PROJECT" && XDG_CONFIG_HOME="$TMP/absent-key-config" "$CORRAL_BIN" encrypt keyless 2>&1)
-    has 'encrypt expands the key command' "'CORRAL_TEST_ABSENT' for 'key_command'" "$out"
+    has 'an unset variable in the key command stops encrypt' "'key_command' in" "$out"
 
     # Without a key command the passphrase is asked twice, and it is the one
     # the home opens with afterwards.
@@ -4742,9 +5363,9 @@ is  'a zero namespace limit fails' 'FAIL' "${row%% *}"
 
 section 'mounts inside the project'
 
-# The project bind comes last, so a mount whose target is the project or a
-# directory inside it has to be emitted after that bind, or the bind covers
-# it and the mount is silently lost. '-m .::ro' is the read-only project, for
+# A mount whose target is the project or a directory inside it has to be
+# emitted after the project bind, or the bind covers it and the mount is
+# silently lost. '-m .::ro' is the read-only project, for
 # an untrusted checkout or someone else's build script.
 echo readable > "$PROJECT/readable"
 has 'the project is read only under -m .::ro' 'Read-only file system' \
