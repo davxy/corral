@@ -4554,6 +4554,7 @@ EOF
 cat > "$STANDIN/bin/fusermount" <<'EOF'
 #!/bin/sh
 [ "$STANDIN_WAIT" != fusermount ] || { touch "$STANDIN/waits"; sleep 0.5; }
+[ "$2" != -z ] || exec umount -l "$3"
 exec umount "$2"
 EOF
 chmod 755 "$STANDIN/bin/cryfs" "$STANDIN/bin/fusermount"
@@ -4625,13 +4626,35 @@ os.waitpid(child, 0)" "$CORRAL_BIN" -m "$STANDIN:/tmp/s:rw" --force -u enc \
     is 'corral closes a home to others also when cryfs mounts it open' '700' \
        "$(standin '"$CORRAL_BIN" -u enc sh -c "stat -c %a ~"')"
 
-    # The home stays mounted when another program of the host uses it, and corral said
-    # nothing. It is no fault when that is another sandbox of the user.
+    # A program of the host in the home makes the unmount fail. The home then stayed in
+    # clear for every program, until somebody unmounted it by hand.
     out=$(standin '"$CORRAL_BIN" -m "$STANDIN:/tmp/s:rw" --force -u enc \
-                       sh -c "touch /tmp/s/waits; sleep 0.5" & corral=$!
-                   await "$STANDIN/waits"; cd "$STANDIN/homes/enc"; wait "$corral"; state')
-    has 'corral says that a home stays unlocked' "stays unlocked" "$out"
-    has 'and it does' 'unlocked' "${out##*$'\n'}"
+                       sh -c "echo kept > ~/file; touch /tmp/s/waits; sleep 0.5" & corral=$!
+                   await "$STANDIN/waits"; cd "$STANDIN/homes/enc"; wait "$corral"
+                   echo "$$ $? $(state) $(ls -A "$STANDIN/homes/enc" | wc -l) $(cat file)"')
+    last=${out##*$'\n'}
+    is  'the exit locks a home that a program of the host is in' '0 locked 0' \
+        "$(echo "$last" | cut -d' ' -f2-4)"
+    is  'and that program keeps its files' 'kept' "${last##* }"
+    has 'and corral names it' "bash (${last%% *})" "$out"
+    # That unmount works also under a sandbox, so the first exit must not do it.
+    is  'but not while another sandbox uses the home' '0 unlocked 0 locked' \
+        "$(echo $(standin '"$CORRAL_BIN" -m "$STANDIN:/tmp/s:rw" --force -u enc \
+                               sh -c "touch /tmp/s/waits; until [ -e /tmp/s/go ]; do sleep 0.1; done" \
+                               2>/dev/null & corral=$!
+                           await "$STANDIN/waits"; cd "$STANDIN/homes/enc"
+                           "$CORRAL_BIN" -u enc true; echo "$? $(state)"
+                           touch "$STANDIN/go"; wait "$corral"; echo "$? $(state)"'))"
+    # That shell has no current directory then, and Python cannot start there.
+    out=$(standin 'mount -t tmpfs none "$STANDIN/homes/enc"; cd "$STANDIN/homes/enc"
+                   umount -l "$STANDIN/homes/enc"; "$CORRAL_BIN" -u enc true')
+    has   'a start from a shell in a detached home gets a message' 'current directory' "$out"
+    hasnt 'and no traceback' 'Traceback' "$out"
+    # After SIGKILL of corral the home stays unlocked, and the next start opened it for
+    # whoever ran it, without the passphrase.
+    is  'a start does not use a home that no sandbox unlocked' 'mounted again locked' \
+        "$(echo $(standin 'mount -t tmpfs none "$STANDIN/homes/enc"; touch "$STANDIN/homes/enc/left"
+                           "$CORRAL_BIN" -u enc sh -c "[ -e ~/left ] || echo mounted again"; state'))"
     is  'corral says nothing when another sandbox uses the home' '0 unlocked 0 locked' \
         "$(echo $(standin '"$CORRAL_BIN" -m "$STANDIN:/tmp/s:rw" --force -u enc \
                                sh -c "touch /tmp/s/waits; until [ -e /tmp/s/go ]; do sleep 0.1; done" &
@@ -4726,6 +4749,21 @@ if command -v cryfs >/dev/null && command -v fusermount >/dev/null && [ -c /dev/
     # enc CODE [corral args...] - run CODE as the encrypted user.
     enc() { XDG_CONFIG_HOME="$ENCCFG" inside "$PROJECT" "$1" -u locked "${@:2}"; }
 
+    # sleeper SECONDS [corral args...] - a background sandbox that sleeps, with
+    # corral as $BGPID. False when a stale one is there or it does not start.
+    sleeper() {
+        sleeping "$1" && return 1
+        (cd "$PROJECT" && XDG_CONFIG_HOME="$ENCCFG" exec "$CORRAL_BIN" -p "${@:2}" sleep "$1") \
+            >/dev/null 2>&1 &
+        BGPID=$!
+        await_sleep "$1" && return 0
+        reap "$BGPID"
+        return 1
+    }
+    # end_sleeper SECONDS - end that sandbox and wait for its corral.
+    end_sleeper() { kill "$(pgrep -f "^sleep $1\$")"; reap "$BGPID"; }
+    daemon() { pgrep -f "^cryfs $CIPHER " >/dev/null; }
+
     is 'the suite starts with the home locked' 'locked' "$(state)"
     is 'the files of an encrypted home are visible inside' 'plain' "$(enc 'cat ~/plain')"
     is 'and the home is locked again after the exit' 'locked' "$(state)"
@@ -4781,13 +4819,47 @@ memory_limit = \"64M\""
         fi
     fi
 
-    # A home unlocked by hand is used as is, and locked at the exit all the
-    # same. The wrong key proves that corral did not run cryfs.
+    # A home can be unlocked with no sandbox in it: by hand, or after SIGKILL of
+    # corral. It opens as always, but not for somebody without the passphrase.
     printf 'secret\n' | CRYFS_FRONTEND=noninteractive CRYFS_NO_UPDATE_CHECK=true \
         cryfs "$CIPHER" "$LOCKED" >/dev/null 2>&1
-    is 'a home unlocked by hand is used as is' 'plain' \
-       "$(XDG_CONFIG_HOME="$TMP/wrong-config" inside "$PROJECT" 'cat ~/plain' -u locked)"
-    is 'and locked at the exit all the same' 'locked' "$(state)"
+    is 'a home unlocked by hand opens with the passphrase' 'plain' "$(enc 'cat ~/plain')"
+    is 'and is locked at the exit all the same' 'locked' "$(state)"
+    if sleeper 31711 -u locked; then
+        kill -KILL "$BGPID"
+        reap "$BGPID"
+        is   'SIGKILL of corral leaves the home unlocked' 'unlocked' "$(state)"
+        XDG_CONFIG_HOME="$TMP/wrong-config" corral_err "$PROJECT" -u locked true
+        isnt 'and the next start needs the passphrase' '0' "$PSTATUS"
+        is   'and locks the home without it' 'locked' "$(state)"
+    else
+        bad 'SIGKILL of corral leaves the home unlocked' 'the sandbox never started'
+    fi
+
+    # A shell of the host that stays in the home after the last exit. corral takes the
+    # path away, and cryfs ends when the shell leaves, with no command by hand.
+    if sleeper 31708 -u locked; then
+        (cd "$LOCKED" && exec sleep 31709) &
+        HOLDER=$!
+        await_sleep 31709
+        end_sleeper 31708
+        is   'the last exit locks a home that a program of the host is in' 'locked' "$(state)"
+        is   'and cryfs serves that program' 'there' "$(daemon && echo there || echo gone)"
+        XDG_CONFIG_HOME="$ENCCFG" corral_err "$PROJECT" -u locked true
+        isnt 'a start before that program ends is refused' '0' "$PSTATUS"
+        has  'and the refusal names it' "sleep ($HOLDER)" "$ERR_OUT"
+        # A new home with the same name would share the cipher directory with that cryfs.
+        out=$(printf 'y\n' | (cd "$PROJECT" && XDG_CONFIG_HOME="$ENCCFG" "$CORRAL_BIN" remove locked 2>&1)); status=$?
+        isnt 'and so is remove' '0' "$status"
+        is   'which deletes nothing' 'there' "$([ -e "$CIPHER/cryfs.config" ] && echo there || echo gone)"
+        kill "$HOLDER"
+        wait "$HOLDER" 2>/dev/null
+        for _ in $(seq 50); do daemon || break; sleep 0.1; done
+        is   'cryfs ends with that program' 'gone' "$(daemon && echo there || echo gone)"
+        is   'and the next start works' 'plain' "$(enc 'cat ~/plain')"
+    else
+        bad 'the last exit locks a home that a program of the host is in' 'the sandbox never started'
+    fi
 
     XDG_CONFIG_HOME="$TMP/wrong-config" corral_err "$PROJECT" -u locked true
     isnt 'a wrong passphrase stops the start' '0' "$PSTATUS"
@@ -4833,19 +4905,6 @@ memory_limit = \"64M\""
     is  '--dry-run mounts nothing' 'locked' "$(state)"
     is  'and puts nothing into the mount point' '' "$(ls -A "$LOCKED")"
 
-    # sleeper SECONDS [corral args...] - a background sandbox that sleeps, with
-    # corral as $BGPID. False when a stale one is there or it does not start.
-    sleeper() {
-        sleeping "$1" && return 1
-        (cd "$PROJECT" && XDG_CONFIG_HOME="$ENCCFG" exec "$CORRAL_BIN" -p "${@:2}" sleep "$1") \
-            >/dev/null 2>&1 &
-        BGPID=$!
-        await_sleep "$1" && return 0
-        reap "$BGPID"
-        return 1
-    }
-    # end_sleeper SECONDS - end that sandbox and wait for its corral.
-    end_sleeper() { kill "$(pgrep -f "^sleep $1\$")"; reap "$BGPID"; }
     # size DIR - what corral prints for the disk usage of DIR.
     size() {
         python3 - "$CORRAL_BIN" "$1" <<'PY'
@@ -4856,8 +4915,6 @@ exec(open(sys.argv[1]).read(), corral)
 print(corral["format_size"](corral["disk_usage"](Path(sys.argv[2]))))
 PY
     }
-    daemon() { pgrep -f "^cryfs $CIPHER " >/dev/null; }
-
     # 'cryfs-unmount' by hand is a lazy unmount: it takes the mount point away
     # under a running sandbox, and the daemon lives on through the sandbox's
     # bind. cryfs would mount the same cipher directory a second time without
@@ -4904,15 +4961,19 @@ PY
         fi
     done
     # No lock stops an unmount by hand, so the start has to see it.
-    printf 'secret\n' | CRYFS_FRONTEND=noninteractive CRYFS_NO_UPDATE_CHECK=true \
-        cryfs "$CIPHER" "$LOCKED" >/dev/null 2>&1
-    paused_locked mounted
-    fusermount -u "$LOCKED"
-    touch "$TMP/go"
-    wait "$PAUSED"
-    isnt 'a start refuses a home that is unmounted by hand after the check' '0' "$?"
-    has  'and says so' "'$LOCKED' was unmounted" "$(cat "$TMP/paused-out")"
-    is   'and writes nothing in clear' '' "$(in_clear)"
+    if sleeper 31710 -u locked; then
+        paused_locked note_device
+        fusermount -u -z "$LOCKED"
+        touch "$TMP/go"
+        wait "$PAUSED"
+        isnt 'a start refuses a home that is unmounted by hand after the check' '0' "$?"
+        has  'and says so' "'$LOCKED' was unmounted" "$(cat "$TMP/paused-out")"
+        is   'and writes nothing in clear' '' "$(in_clear)"
+        end_sleeper 31710
+        for _ in $(seq 50); do daemon || break; sleep 0.1; done
+    else
+        bad 'a start refuses a home that is unmounted by hand after the check' 'the sandbox never started'
+    fi
 
     # The cryfs of the last sandbox lives for a moment after the unmount, and a
     # start in that moment failed. A process with its name and arguments stands

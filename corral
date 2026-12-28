@@ -44,7 +44,10 @@ def xdg_directory(name, default):
     return path if path.is_absolute() else Path(default)
 
 
-CWD = Path.cwd().resolve()
+try:
+    CWD = Path.cwd().resolve()
+except FileNotFoundError:
+    raise SystemExit("the current directory is deleted or unmounted; go to another one.") from None
 XDG_CONFIG_HOME = xdg_directory("XDG_CONFIG_HOME", Path.home() / ".config")
 CONFIG_PATH = XDG_CONFIG_HOME / "corral" / "config.toml"
 
@@ -649,6 +652,11 @@ def make_private(directory):
                   file=sys.stderr)
 
 
+def open_lock(homes, username, name):
+    path = make_generated_dir(homes, username) / name
+    return os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+
+
 def lock_home(homes, username, operation, wait=True):
     """Lock the home of USERNAME, and return the descriptor that keeps the lock.
 
@@ -657,8 +665,7 @@ def lock_home(homes, username, operation, wait=True):
     encrypted home, makes it, takes hold of it or ends it. A lock on a directory
     fails on NFS, which wants a file that is open for writing.
     """
-    path = make_generated_dir(homes, username) / "home.lock"
-    lock = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    lock = open_lock(homes, username, "home.lock")
     try:
         fcntl.flock(lock, operation | fcntl.LOCK_NB)
     except BlockingIOError:
@@ -675,8 +682,54 @@ def lock_home(homes, username, operation, wait=True):
     return lock
 
 
+def in_use(homes, username):
+    """Whether a corral uses the encrypted home of USERNAME. Each one shares the
+    lock on 'users.lock' from the mount to its exit."""
+    lock = open_lock(homes, username, "users.lock")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    finally:
+        os.close(lock)
+    return False
+
+
 def mounted(path):
     return any(point == path for _, _, point in mount_table())
+
+
+def device_file(homes, username):
+    """The device number of the encrypted home. After a lazy unmount, nothing else
+    tells which programs still have the home open."""
+    return generated_dir(homes, username) / "device"
+
+
+def note_device(homes, username):
+    devices = [device for device, _, point in mount_table() if point == homes / username]
+    write_generated(device_file(homes, username), "".join(devices[-1:]).encode())
+
+
+def programs_in_home(homes, username):
+    """The programs that have the encrypted home open, mounted or not, for a message."""
+    noted = device_file(homes, username)
+    device = noted.read_text() if noted.exists() else ""
+
+    def in_home(link):
+        try:
+            number = link.stat().st_dev
+        except OSError:
+            return False
+        return f"{os.major(number)}:{os.minor(number)}" == device
+
+    programs = []
+    for process in Path("/proc").glob("[0-9]*"):
+        with contextlib.suppress(OSError):
+            links = [process / name for name in ("cwd", "root", "exe")]
+            links += (process / "fd").iterdir()
+            if process.name != str(os.getpid()) and any(map(in_home, links)):
+                programs.append(f"{(process / 'comm').read_text().strip()} ({process.name})")
+    return printable(", ".join(programs)) or "one that corral cannot see"
 
 
 def seccomp_filters(status):
@@ -741,10 +794,48 @@ def mount_cipher(cipher, mount_point, passphrase, *options):
         raise SystemExit(f"cannot mount '{cipher}' on '{mount_point}': {said}")
 
 
-def unmount(mount_point):
-    run = subprocess.run(["fusermount", "-u", str(mount_point)], capture_output=True, text=True)
+def unmount(mount_point, *options):
+    run = subprocess.run(["fusermount", "-u", *options, str(mount_point)], capture_output=True,
+                         text=True)
     if run.returncode != 0:
         raise SystemExit(f"cannot unmount '{mount_point}': {run.stderr.strip()}")
+
+
+def detach_home(homes, username):
+    """Unmount the encrypted home, unless another corral uses it. Returns whether a
+    program of the host still has it open.
+
+    Such a program makes the unmount fail. A lazy one takes the path away at once,
+    and cryfs ends when the last program leaves. It does not fail under a sandbox
+    either, so only 'users.lock' keeps the home of another sandbox mounted.
+    """
+    home = homes / username
+    if not mounted(home) or in_use(homes, username):
+        return False
+    note_device(homes, username)
+    if subprocess.run(["fusermount", "-u", str(home)], capture_output=True).returncode == 0:
+        device_file(homes, username).unlink()
+        return False
+    unmount(home, "-z")
+    return True
+
+
+def wait_for_cryfs(homes, username):
+    """Wait for the end of the cryfs that serves the cipher directory.
+
+    cryfs mounts a cipher directory a second time without a word, and two of
+    them corrupt it. After a lazy unmount, of corral or by hand, the mount point is
+    gone and the daemon lives on until the last program leaves the home. The daemon
+    of a sandbox that just ended is gone in a moment.
+    """
+    cipher = cipher_dir(homes, username)
+    deadline = time.monotonic() + 3
+    while process_with("cryfs", str(cipher)):
+        if time.monotonic() > deadline:
+            raise SystemExit(f"cryfs still serves '{cipher}' for these programs: "
+                             f"{programs_in_home(homes, username)}.\n"
+                             f"End them, or leave the home there, and try again.")
+        time.sleep(0.05)
 
 
 def config_command(options, command, *arguments):
@@ -786,64 +877,58 @@ def new_passphrase(config, username):
 
 
 def mount_home(homes, username, config):
-    """Mount the cipher directory on the home.
-
-    cryfs mounts a cipher directory a second time without a word, and two of
-    them corrupt it. A 'cryfs-unmount' by hand under a running sandbox leaves
-    exactly that: the mount point is gone, the daemon lives on through the
-    sandbox's bind. The daemon of a sandbox that just ended is gone in a moment.
-    """
-    cipher = cipher_dir(homes, username)
+    """Mount the cipher directory on the home."""
     if not shutil.which("cryfs"):
         raise SystemExit(f"the home of '{username}' is encrypted and needs 'cryfs'; is the cryfs "
                          f"package installed?")
-    deadline = time.monotonic() + 3
-    while process_with("cryfs", str(cipher)):
-        if time.monotonic() > deadline:
-            raise SystemExit(f"cryfs already serves '{cipher}', mounted elsewhere or detached "
-                             f"under a sandbox that still runs, and a second mount would corrupt "
-                             f"it.\nExit that sandbox, or unmount it, and try again.")
-        time.sleep(0.05)
-    mount_cipher(cipher, homes / username, read_passphrase(config, username))
+    wait_for_cryfs(homes, username)
+    mount_cipher(cipher_dir(homes, username), homes / username, read_passphrase(config, username))
 
 
 def unlock_home(homes, username, config):
-    """The encrypted home, mounted unless it is already. Returns a descriptor
-    that keeps it mounted; see close_home."""
+    """Mount the encrypted home, unless another sandbox uses it already. Returns two
+    descriptors that keep it mounted; see close_home."""
     home = homes / username
     with os.fdopen(lock_home(homes, username, fcntl.LOCK_EX)):
+        # After SIGKILL of corral the home is still unlocked. Without this, the start
+        # would open it for somebody who does not have the passphrase.
+        detach_home(homes, username)
         try:
             if not mounted(home):
                 mount_home(homes, username, config)
+            note_device(homes, username)
             make_private(home)
             held = os.open(home, os.O_RDONLY | os.O_DIRECTORY)
+            use = open_lock(homes, username, "users.lock")
+            fcntl.flock(use, fcntl.LOCK_SH)
         except BaseException:
-            if mounted(home):
-                subprocess.run(["fusermount", "-u", str(home)], capture_output=True)
+            detach_home(homes, username)
             raise
     # An unmount by hand takes no lock. The sandbox would write in clear.
     if os.fstat(held).st_dev == homes.stat().st_dev:
         raise SystemExit(f"'{home}' was unmounted while the sandbox started; try again.")
-    return held
+    return held, use
 
 
-def close_home(homes, username, held):
+def close_home(homes, username, held, use):
     """Unmount the encrypted home, unless another sandbox of the user still uses it.
 
     The kernel counts the users of each mount on its own, and a sandbox uses
     the home through a bind of its own, so the unmount on the host would go
-    through under a running sandbox. Each corral holds the host mount open
-    instead, with HELD, and fusermount refuses with 'busy' while any does.
+    through under a running sandbox. So each corral has a share of 'users.lock',
+    with USE. It also holds the host mount open, with HELD, and 'fusermount -u' by
+    hand refuses with 'busy' while any does.
     """
     signal.pthread_sigmask(signal.SIG_BLOCK, END_SIGNALS)
-    home = homes / username
     with os.fdopen(lock_home(homes, username, fcntl.LOCK_EX)):
         os.close(held)
-        run = subprocess.run(["fusermount", "-u", str(home)], capture_output=True, text=True)
-        if mounted(home) and not process_with("bwrap", "--bind", str(home)):
-            print(f"The home of '{username}' stays unlocked: {run.stderr.strip()}\n"
-                  f"End the program that uses '{home}', then run 'fusermount -u' on it.",
-                  file=sys.stderr)
+        fcntl.flock(use, fcntl.LOCK_UN)
+        still_open = detach_home(homes, username)
+    if still_open:
+        print(f"The home of '{username}' is locked, but these programs still have it open: "
+              f"{programs_in_home(homes, username)}.\n"
+              f"'{username}' cannot start again until they end or leave the home.",
+              file=sys.stderr)
 
 
 @contextlib.contextmanager
@@ -874,12 +959,12 @@ def sandbox_home(homes, username, config, dry_run):
         yield
         return
     write_generated(encrypted_mark(homes, username), b"")
-    held = unlock_home(homes, username, config)
+    held, use = unlock_home(homes, username, config)
     try:
         seed_home(home)
         yield
     finally:
-        close_home(homes, username, held)
+        close_home(homes, username, held, use)
 
 
 def tree_entries(root):
@@ -2409,6 +2494,7 @@ def remove_home(rest):
         raise SystemExit("Aborted.")
     if mounted(home):
         unmount(home)
+    wait_for_cryfs(homes, username)
     delete_tree(home)
     if cipher.is_dir():
         shutil.rmtree(cipher)

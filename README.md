@@ -270,23 +270,27 @@ of the cipher directory. `corral remove NAME` unmounts and deletes the cipher
 directory too. Both `encrypt` and `remove` refuse while a sandbox of the user
 runs, and a start waits while one of them works.
 
-Do not run `cryfs-unmount` on a home while a sandbox uses it or starts. It is
-a lazy unmount: the mount point goes, the cryfs process lives on through the
-sandbox, and a second mount of the cipher directory would corrupt it. corral
-refuses to start the user until that process is gone. A sandbox that starts
-at that moment writes in clear to the mount point.
+corral also locks the home when the terminal closes or when it gets SIGTERM.
+After SIGKILL the home stays unlocked until the next start of the user. That
+start locks it first and asks for the passphrase, also when you mounted the
+home by hand.
 
-corral also locks the home when the terminal closes or when it gets SIGTERM. A
-program on the host that uses the home keeps it unlocked, and corral then says
-so. After SIGKILL the home stays unlocked until the next sandbox of the user
-exits.
+A program on the host can still be in the home when the last sandbox exits, for
+example a shell. corral then takes `<homes>/NAME` away for all other programs,
+and names the ones that still have it open. They keep their access, and cryfs
+ends when the last of them ends or leaves the home. A second cryfs on the same
+cipher directory would corrupt it, so until then corral refuses to start or to
+remove the user.
+
+Do not run `cryfs-unmount` on a home while a sandbox uses it or starts. A
+sandbox that starts at that moment writes in clear to the mount point.
 
 corral also refuses to start the user when the cipher directory is gone,
 because the sandbox would write in clear. If you decrypted the home by hand,
 delete `<homes>/.corral/NAME/encrypted`.
 
 `--dry-run` prints the cryfs command before the bwrap command and mounts
-nothing. A home that you mounted by hand is used as is.
+nothing.
 
 ## Filesystem
 
@@ -697,7 +701,8 @@ boundary against hostile code.
   `dockerd -H tcp://127.0.0.1:2375`.
 - Anything in a sandbox can use the credentials in its home. After
   `gh auth login`, an agent can push and read private repositories.
-- An encrypted home is in clear on the host while a sandbox of the user runs.
+- An encrypted home is in clear on the host while a sandbox of the user runs,
+  and after that for each program that is still in it.
 - A file that you redirect to corral is open in the sandbox, and a program can
   open it again with all the access that you have. It can write to the file of
   `corral < file`, and read that of `corral >> file`. With `cat file | corral`
