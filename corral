@@ -57,7 +57,7 @@ CONFIG_PATH = XDG_CONFIG_HOME / "corral" / "config.toml"
 # 'key_command' gets the user as '$1'.
 USERS_DIR = XDG_CONFIG_HOME / "corral" / "users"
 USER_KEYS = ("network", "vpn", "shell", "mounts", "env", "hide", "wayland", "background",
-             "memory_limit", "process_limit")
+             "autostart", "memory_limit", "process_limit")
 
 # The flags a project ships with, read from the project directory only. A file
 # found by walking upward is one the caller may never have read.
@@ -732,6 +732,18 @@ def programs_in_home(homes, username):
     return printable(", ".join(programs)) or "one that corral cannot see"
 
 
+def hold_autostart(homes, username):
+    """Whether this sandbox starts the 'autostart' programs. The lock stays until
+    corral ends: a browser in each of two sandboxes would damage its one profile."""
+    lock = open_lock(homes, username, "autostart.lock")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(lock)
+        return False
+    return True
+
+
 def seccomp_filters(status):
     count = re.search(r"^Seccomp_filters:\t(\d+)", status, re.MULTILINE)
     return int(count[1]) if count else 0
@@ -1334,6 +1346,15 @@ def choose_shell(sources, hidden):
         return str(Path(shell).expanduser())
     shell = os.environ.get("SHELL", "")
     return shell if shell and runnable(shell) else "/bin/bash"
+
+
+def autostart_command(programs):
+    """The start of a command that starts PROGRAMS and then becomes the shell. In a
+    session of its own, a program cannot take the keys, and Ctrl-C does not reach it."""
+    lines = [f"setsid -f bash -lc {shlex.quote(program)} "
+             f"</dev/null >/tmp/corral-autostart-{number}.log 2>&1"
+             for number, program in enumerate(programs, 1)]
+    return ["sh", "-c", "\n".join([*lines, 'exec "$0" "$@"'])]
 
 
 def inside_project(target, project_dir):
@@ -2793,6 +2814,22 @@ def config_hide(sources):
     return paths
 
 
+def config_autostart(sources):
+    """The programs that each source starts, as its label and lines for bash."""
+    started = []
+    for label, table in sources:
+        programs = table.get("autostart", [])
+        if not (isinstance(programs, list) and all(
+                program and (isinstance(program, str) or isinstance(program, list)
+                             and all(isinstance(part, str) for part in program))
+                for program in programs)):
+            raise SystemExit(f"'autostart' in '{label}' must be a list of commands, each one "
+                             f"a string or a list of strings")
+        started.append((label, [program if isinstance(program, str) else shlex.join(program)
+                                for program in programs]))
+    return started
+
+
 def config_env(sources, project, args):
     """The variables of each source, without those that a later source, the
     project file or a flag replaces."""
@@ -2918,6 +2955,12 @@ def expand(text, key, label):
     return "".join(parts)
 
 
+def expand_value(value, key, label):
+    if isinstance(value, list):
+        return [expand_value(item, key, label) for item in value]
+    return expand(value, key, label) if isinstance(value, str) else value
+
+
 def expand_table(table, label):
     """TABLE with every value expanded, but not the values of a table in it.
 
@@ -2927,15 +2970,10 @@ def expand_table(table, label):
     """
     expanded = {}
     for key, value in table.items():
-        if isinstance(value, list):
-            expanded[key] = [expand(item, key, label) if isinstance(item, str) else item
-                             for item in value]
-        elif isinstance(value, str) and key == "key_command":
+        if isinstance(value, str) and key == "key_command":
             expanded[key] = value.replace("$$", "$")
-        elif isinstance(value, str):
-            expanded[key] = expand(value, key, label)
         else:
-            expanded[key] = value
+            expanded[key] = expand_value(value, key, label)
     return expanded
 
 
@@ -3043,6 +3081,7 @@ def main():
     command, carried = build_command(sources, project, args, username)
     command = limits + command
     background = chosen_background(sources)
+    programs = [program for _, lines in config_autostart(sources) for program in lines]
     homes = Path(settings["homes"]).expanduser()
     with sandbox_home(homes, username, settings, args.dry_run):
         for label, flags in config_flags([(CONFIG_PATH, config)] + users, project, args):
@@ -3051,6 +3090,16 @@ def main():
         if flags:
             line = printable(shlex.join(flags)).replace("\n", "\\n")
             print(f"{PROJECT_FILE}: {line}", file=sys.stderr)
+        if programs and not args.command:
+            if hold_autostart(homes, username):
+                for label, lines in config_autostart([(CONFIG_PATH, config)] + users):
+                    if lines:
+                        print(f"{label}: autostart {shlex.join(lines)}", file=sys.stderr)
+                # The command ends with the shell and its '-l'.
+                command[-2:-2] = autostart_command(programs)
+            else:
+                print(f"corral: another sandbox of '{username}' runs the 'autostart' programs.",
+                      file=sys.stderr)
         if args.dry_run:
             environment = [f"{name}={value}" for name, value in carried.items()]
             print(printable(shlex.join(["env", *environment, *command])))

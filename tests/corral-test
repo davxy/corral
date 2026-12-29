@@ -2985,7 +2985,7 @@ keys = set(config).union(*config.get("users", {}).values())
 print(" ".join(sorted(keys)))' "$1" 2>&1
 }
 is 'the example config names every key' \
-   'background default_user env hide homes key_command memory_limit mounts network process_limit project_users shell users vpn wayland' \
+   'autostart background default_user env hide homes key_command memory_limit mounts network process_limit project_users shell users vpn wayland' \
    "$(toml_keys "$(dirname "$CORRAL_BIN")/config.example.toml")"
 
 # The script holds the version. setup.py reads it from there with the pattern
@@ -4182,6 +4182,171 @@ else
 fi
 
 
+section 'autostart'
+
+# A user that seeds torrents or browses needs the same program at each start. The
+# 'autostart' key starts it next to the shell. The shell must not notice: the
+# program gets no terminal, no input and no signal of a key, or it would take what
+# the user types, and Ctrl-C for the shell would end it. It must not outlive the
+# sandbox either, and the exit status stays that of the shell.
+ACFG="$TMP/autostart-config"
+ACFG_FILE="$ACFG/corral/config.toml"
+AUSER_FILE="$ACFG/corral/users/other.toml"
+AHOMES="$TMP/autostart-homes"
+mkdir -p "$ACFG/corral/users"
+# autostart_config LINES... - the config: the base keys, then LINES. No user file.
+autostart_config() {
+    printf 'homes = "%s"\nnetwork = "none"\nshell = "/bin/bash"\n' "$AHOMES" > "$ACFG_FILE"
+    printf '%s\n' "$@" >> "$ACFG_FILE"
+    rm -f "$AUSER_FILE"
+}
+# in_shell CODE [corral args...] - give CODE to the shell of an interactive start, and
+# print what it wrote. 'await FILE' in CODE prints FILE when it has content.
+in_shell() {
+    (cd "$PROJECT" && printf '%s\n' \
+        'await() { for _ in $(seq 100); do [ -s "$1" ] && break; sleep 0.05; done; cat "$1"; }' \
+        'echo __B__' "$1" 'echo __E__' |
+        XDG_CONFIG_HOME="$ACFG" "$CORRAL_BIN" "${@:2}" 2>/dev/null) | sed -n '/^__B__$/,/^__E__$/{//!p;}'
+}
+aerr() { XDG_CONFIG_HOME="$ACFG" corral_err "$PROJECT" "$@"; }
+
+autostart_config "autostart = [
+    \"echo ~ 'two  words' > /tmp/string\",
+    [\"sh\", \"-c\", \"printf '%s|' \\\"\$@\\\" > /tmp/list\", \"_\", \"~\", \"two  words\", \"\$\$HOME\", \"\$CORRAL_TEST_VALUE\"],
+]"
+export CORRAL_TEST_VALUE="it's  the host"
+is 'a string runs as a line of the shell' '/home/corral two  words' "$(in_shell 'await /tmp/string')"
+is 'a list gives its exact arguments, also with a value of the host' \
+   "~|two  words|\$HOME|it's  the host|" "$(in_shell 'await /tmp/list; echo')"
+
+autostart_config 'autostart = ["echo out; echo error >&2; cat; no-such-program", "echo second"]'
+is 'the output of each program goes to a file of its own' 'out error second' \
+   "$(in_shell 'sleep 0.5; echo $(head -2 /tmp/corral-autostart-1.log) $(cat /tmp/corral-autostart-2.log)')"
+is 'so does the reason when one does not start' 'no-such-program: command not found' \
+   "$(in_shell 'sleep 0.5; grep -o "no-such-program: .*" /tmp/corral-autostart-1.log')"
+
+autostart_config 'autostart = ["echo config >> /tmp/sources"]' \
+                 '[users.other]' 'autostart = ["sleep 0.2; echo section >> /tmp/sources"]'
+printf 'autostart = ["sleep 0.4; echo file >> /tmp/sources"]\n' > "$AUSER_FILE"
+is 'the config, the section and the file of a user add their programs' 'config section file' \
+   "$(in_shell 'sleep 1; echo $(cat /tmp/sources)' -u other)"
+is 'another user gets those of the config alone' 'config' \
+   "$(in_shell 'sleep 1; echo $(cat /tmp/sources)')"
+
+# The second program tells whether it can open the terminal, and the first one
+# whether the Ctrl-C for the 'sleep' of the shell reached it.
+autostart_config 'autostart = [' \
+    "    \"trap 'echo interrupted > /tmp/signal' INT; echo > /tmp/waits; while :; do sleep 0.1; done\"," \
+    '    "(: < /dev/tty) 2>/dev/null && echo terminal > /tmp/tty || echo none > /tmp/tty",' ']'
+on_keys() {
+    python3 - "$CORRAL_BIN" "$PROJECT" "$ACFG" <<'EOF'
+import os, pty, re, select, sys, time
+corral, project, config_home = sys.argv[1:]
+pid, terminal = pty.fork()
+if pid == 0:
+    os.chdir(project)
+    os.environ["XDG_CONFIG_HOME"] = config_home
+    os.execv(corral, [corral])
+output = ""
+
+
+def expect(pattern):
+    global output
+    deadline = time.monotonic() + 15
+    while not (match := re.search(pattern, output)):
+        if not select.select([terminal], [], [], max(0, deadline - time.monotonic()))[0]:
+            print(f"no {pattern!r} in {output[-300:]!r}")
+            sys.exit()
+        output += os.read(terminal, 4096).decode(errors="replace")
+    output = output[match.end():]
+    return match[1]
+
+
+os.write(terminal, b"until [ -s /tmp/tty ] && [ -s /tmp/waits ]; do sleep 0.1; done; echo at_$((1))_shell; sleep 40\r")
+expect("(at_1_shell)")
+time.sleep(0.3)
+os.write(terminal, b"\x03")
+time.sleep(0.3)
+os.write(terminal, b"echo \"result=$(cat /tmp/tty) $(cat /tmp/signal 2>/dev/null || echo unharmed).\"\r")
+print(expect(r"result=(\w+ \w+)\."))
+os.write(terminal, b"exit\r")
+os.waitpid(pid, 0)
+EOF
+}
+is 'a program has no terminal, and Ctrl-C does not reach it' 'none unharmed' "$(on_keys)"
+
+for mode in $modes; do
+    autostart_config 'autostart = ["exec sleep 31731"]'
+    ran=$(cd "$PROJECT" && printf '%s\n' \
+              'for _ in $(seq 100); do pgrep -f "^sleep 31731$" >/dev/null && break; sleep 0.05; done' \
+              'pgrep -f "^sleep 31731$" >/dev/null && echo ran' 'exit 7' |
+              XDG_CONFIG_HOME="$ACFG" "$CORRAL_BIN" -n "$mode" 2>/dev/null; echo "status $?")
+    await_gone 31731
+    is "$mode: a program ends with the shell, and the exit status is that of the shell" \
+       'ran status 7 gone' "$(echo $ran) $(sleeping 31731 && echo still there || echo gone)"
+done
+
+# 'corral ls' would open the browser and kill it a moment later.
+autostart_config 'autostart = ["echo started >> ~/starts"]'
+rm -f "$AHOMES/corral/starts"
+aerr sleep 0.5
+is    'a start with a command starts no program' 'absent' \
+      "$([ -e "$AHOMES/corral/starts" ] && echo there || echo absent)"
+hasnt 'and says nothing of them' 'autostart' "$ERR_OUT"
+aerr --dry-run
+is    'nor does a dry run' 'absent' "$([ -e "$AHOMES/corral/starts" ] && echo there || echo absent)"
+has   'but it shows them' 'setsid -f bash -lc' "$ERR_OUT"
+
+# Two sandboxes of one user share the home, and two browsers on one profile, or two
+# torrent programs on one session, damage it. The first sandbox stays until ~/go is
+# there. A sandbox with a command starts nothing, so it does not count as the first.
+(cd "$PROJECT" && XDG_CONFIG_HOME="$ACFG" "$CORRAL_BIN" sleep 31732 >/dev/null 2>&1) &
+commander=$!
+await_sleep 31732
+(in_shell 'await ~/starts; until [ -e ~/go ]; do sleep 0.05; done') >/dev/null &
+first=$!
+for _ in $(seq 100); do [ -s "$AHOMES/corral/starts" ] && break; sleep 0.05; done
+second=$(cd "$PROJECT" && echo 'sleep 0.5' | XDG_CONFIG_HOME="$ACFG" "$CORRAL_BIN" 2>&1 >/dev/null)
+is    'a sandbox next to one with a command starts them, and a second one does not' 'started' \
+      "$(cat "$AHOMES/corral/starts")"
+has   'the second one says so' "another sandbox of 'corral' runs the 'autostart' programs" "$second"
+hasnt 'and does not list them' 'echo started' "$second"
+is    'another user has a home of its own, and starts them' 'started' \
+      "$(in_shell 'await ~/starts' -u other)"
+touch "$AHOMES/corral/go"
+wait "$first"
+pkill -f '^sleep 31732$'
+wait "$commander"
+is    'and the next start after the exit starts them again' 'started started' \
+      "$(in_shell 'sleep 0.5; echo $(cat ~/starts)')"
+
+autostart_config 'autostart = ["echo $(printf %s-%s host secret)", ["two", "a b"]]' \
+                 '[users.other]' 'autostart = ["firefox"]'
+aerr -u other --dry-run
+has   'the line of the config shows the programs as written' \
+      "$ACFG_FILE: autostart 'echo \$(printf %s-%s host secret)' 'two '\"'\"'a b'\"'\"''" "$ERR_OUT"
+has   'and the section has a line of its own' "$ACFG_FILE [users.other]: autostart firefox" "$ERR_OUT"
+hasnt 'no line shows the output of a command' 'host-secret' \
+      "$(printf '%s\n' "$ERR_OUT" | grep -F "$ACFG_FILE")"
+
+for bad_programs in '"firefox"' '[1]' '[""]' '[[]]' '[["foo", 1]]' '[["foo", ["bar"]]]'; do
+    autostart_config '[users.corral]' "autostart = $bad_programs"
+    aerr --dry-run
+    isnt "autostart = $bad_programs is refused" '0' "$PSTATUS"
+    has  'the refusal names the key and the source' \
+         "'autostart' in '$ACFG_FILE [users.corral]' must be a list" "$ERR_OUT"
+done
+
+# A '.corral.toml' comes with a repository. Its programs would run before the user
+# gives a command, with the tokens that are in the home.
+autostart_config
+mkdir -p "$TMP/autostart-project"
+printf 'autostart = ["true"]\n' > "$TMP/autostart-project/.corral.toml"
+XDG_CONFIG_HOME="$ACFG" corral_err "$TMP/autostart-project" --dry-run
+isnt 'a project file cannot start programs' '0' "$PSTATUS"
+has  'the refusal names the key' "unknown key 'autostart' in '.corral.toml'" "$ERR_OUT"
+
+
 section 'lifecycle'
 
 # The homes root is the one place corral leaves state behind, and until now
@@ -4585,6 +4750,15 @@ if [ "$(standin 'mount -t tmpfs none "$STANDIN/homes/enc" && state')" = unlocked
     is 'stand-in: a sandbox writes to the unlocked home, and the exit locks it' 'unlocked in locked' \
        "$(echo $(standin '"$CORRAL_BIN" -u enc sh -c "echo in > ~/file; cat ~/file" & wait; state;
                           : ' | sed 's/^in$/unlocked in/'))"
+    # The exit kills these programs, and the unmount comes right after it. One that still
+    # had the home open would keep it readable on the host.
+    mkdir -p "$STANDIN/config/corral/users"
+    printf 'shell = "/bin/bash"\nautostart = ["exec 3>~/open; echo ran > ~/ran; exec sleep 5"]\n' \
+        > "$STANDIN/config/corral/users/enc.toml"
+    is 'an autostart program that has the home open does not keep it unlocked' 'ran locked' \
+       "$(echo $(standin 'echo "until [ -s ~/ran ]; do sleep 0.05; done; cat ~/ran" |
+                          "$CORRAL_BIN" -u enc 2>&1 | grep -v ": autostart "; state'))"
+    rm "$STANDIN/config/corral/users/enc.toml"
     # The kernel sends SIGHUP when the terminal closes. It ended corral at once, and the
     # home stayed in clear on the disk of a laptop that the caller closed.
     for signum in TERM:143 HUP:129; do

@@ -96,6 +96,7 @@ The config is `~/.config/corral/config.toml`, or the same path under
 | `vpn` | the same as `--vpn`, see [VPN](#vpn) |
 | `wayland` | `true` does the same as `-w`, see [GUI programs](#gui-programs) |
 | `background` | terminal background while the sandbox runs, as `#rrggbb`, see [Environment variables](#environment-variables) |
+| `autostart` | programs that start with the interactive shell, see [Programs in the background](#programs-in-the-background) |
 | `memory_limit` | most memory of a sandbox, default `80%`, see [Memory and processes](#memory-and-processes) |
 | `process_limit` | most processes and threads of a sandbox, default `16384` |
 | `users` | settings of one sandbox user, see [Settings per user](#settings-per-user) |
@@ -113,9 +114,9 @@ or git would load code of a repository from the current directory. A failed
 command or an unset variable stops the run. `$$` is a literal `$`.
 
 A host path under `mounts` must be absolute or start with `~`, and `--force`
-does not apply to it. Every start prints the config mounts, variables, VPN and
-`-w` on stderr, as written, not expanded. A literal `NAME=VALUE` shows its
-value:
+does not apply to it. Every start prints the config mounts, variables, VPN,
+`-w` and `autostart` on stderr, as written, not expanded. A literal
+`NAME=VALUE` shows its value:
 
 ```
 $ corral
@@ -127,8 +128,8 @@ $ corral
 A section `[users.NAME]` of the config, and a file
 `~/.config/corral/users/NAME.toml`, apply only when the sandbox user is NAME.
 They can set `network`, `vpn`, `shell`, `mounts`, `env`, `hide`, `wayland`,
-`background`, `memory_limit` and `process_limit`. For example, a user that
-downloads through a VPN:
+`background`, `autostart`, `memory_limit` and `process_limit`. For example, a
+user that downloads through a VPN:
 
 ```toml
 [users.torrent]
@@ -137,11 +138,11 @@ vpn = "~/.config/wireguard/torrent.conf"
 mounts = ["~/Downloads/torrent:~/Downloads:rw"]
 ```
 
-The order is the config, the section, then the file. `mounts`, `env` and `hide`
-add up, and a later entry for the same target or name wins. The other keys
-replace the earlier value. The values expand as in the config, but only the
-values of the user that starts. `list`, `remove`, `encrypt` and `check` do not
-read them. Each source prints its own line:
+The order is the config, the section, then the file. `mounts`, `env`, `hide`
+and `autostart` add up, and a later entry for the same target or name wins. The
+other keys replace the earlier value. The values expand as in the config, but
+only the values of the user that starts. `list`, `remove`, `encrypt` and
+`check` do not read them. Each source prints its own line:
 
 ```
 $ corral -u torrent
@@ -600,6 +601,34 @@ in `bash -lc`, and its exit status is the exit status of corral.
 Without a command, corral starts the `shell` key, else `$SHELL`, else
 `/bin/bash`, as a login shell. Your shell setup is in your hidden home, so
 mount it, for example `-m ~/.config/fish:~/.config/fish`.
+
+## Programs in the background
+
+```toml
+[users.torrent]
+wayland = true
+autostart = [
+    "rqbit server start ~/Downloads",
+    ["firefox", "--new-window", "https://example.org/"],
+]
+```
+
+The programs start with the interactive shell, in the sandbox. A string is a
+line for `bash -lc`. A list is a program with its exact arguments. The values
+expand on the host, so `$HOME` is the home on the host. In a string, `~` is the
+sandbox home. A program gets no terminal and no input, and Ctrl-C does not
+reach it. Its output goes to `/tmp/corral-autostart-1.log` in the sandbox, with
+the number of the program in the order config, section, file.
+
+At the exit of the shell the kernel kills the programs, so they cannot save
+anything. Firefox can offer to restore its session at the next start.
+
+A start with a command, such as `corral -u torrent ls`, does not start them. A
+second sandbox of the same user does not either, and says so, because the two
+share one home. When the first one exits, the second one does not start them.
+
+A `.corral.toml` cannot set `autostart`. Every user of the host can read a
+command line, so give a secret to a program with `env`.
 
 ## Uid, capabilities and the terminal
 

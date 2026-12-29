@@ -62,6 +62,15 @@ hide = [
 # turns it off for one start. Without a display on the host, the start stops.
 wayland = false
 
+# Programs that start in the background with the interactive shell, and end with
+# it. A string is a line of bash, a list is a program with its exact arguments.
+# '$HOME' is the home on the host, '~' in a string is the sandbox home. Every
+# start prints these on stderr.
+autostart = [
+    "rqbit server start ~/Downloads",
+    ["firefox", "--new-window", "https://example.org/"],
+]
+
 # The most memory that a sandbox can use, with its /tmp included: a size with K,
 # M, G or T, a part of the memory such as "80%", or "none". A sandbox gets no
 # swap while it has a limit.
@@ -73,7 +82,7 @@ process_limit = 16384
 # Settings of one sandbox user, after the keys above. The file
 # ~/.config/corral/users/NAME.toml holds the same keys and applies after this
 # section. A user can set network, vpn, shell, mounts, env, hide, wayland,
-# background, memory_limit and process_limit.
+# background, autostart, memory_limit and process_limit.
 [users.torrent]
 network = "private"
 # The wg-quick config of a WireGuard tunnel for all the traffic, the same as
